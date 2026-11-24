@@ -1,7 +1,7 @@
 """Characterization tests for the v1-compatible typed option models.
 
 Pins model/planning choice coercion, ``ModelConfig.for_all``, memory config
-merging, and the exact v2 metadata patches each session option produces.
+merging, and the exact v2 metadata patch the system-tools option produces.
 """
 
 from __future__ import annotations
@@ -11,21 +11,13 @@ from pydantic import ValidationError
 
 from maivn import (
     AuthMode,
-    MemoryAssetsConfig,
     MemoryConfig,
-    MemoryResourceConfig,
     MemoryRetrievalConfig,
-    MemorySkillConfig,
     ModelChoice,
     ModelConfig,
     PlanningChoice,
     ProviderCapability,
     ProviderMetadata,
-    SessionExecutionConfig,
-    SessionOrchestrationConfig,
-    StructuredOutputConfig,
-    SwarmAgentConfig,
-    SwarmConfig,
     SystemToolsConfig,
 )
 
@@ -249,125 +241,14 @@ def test_memory_retrieval_bounds_are_enforced() -> None:
     ]
 
 
-def test_memory_assets_patch_uses_v2_metadata_keys() -> None:
-    """Skills, resources and the recall flag map to their metadata keys."""
-    assets = MemoryAssetsConfig(
-        defined_skills=[MemorySkillConfig(name='triage', confidence=0.5)],
-        bound_resources=[MemoryResourceConfig(title='Runbook', tags=['ops'])],
-        recall_turn_active=False,
-    )
-    assert assets.is_configured() is True
-    assert assets.to_metadata_patch() == {
-        'memory_defined_skills': [
-            {
-                'name': 'triage',
-                'steps': [],
-                'preconditions': {},
-                'postconditions': {},
-                'confidence': 0.5,
-                'metadata': {},
-            },
-        ],
-        'memory_bound_resources': [{'title': 'Runbook', 'tags': ['ops']}],
-        'memory_recall_turn_active': False,
-    }
-
-
-def test_empty_memory_assets_are_unconfigured_with_an_empty_patch() -> None:
-    """No assets means no metadata at all."""
-    assets = MemoryAssetsConfig()
-    assert assets.is_configured() is False
-    assert assets.to_metadata_patch() == {}
-    assert MemoryAssetsConfig(recall_turn_active=True).to_metadata_patch() == {
-        'memory_recall_turn_active': True,
-    }
-
-
-def test_memory_payload_configs_ignore_unknown_fields() -> None:
-    """Skill and resource payloads drop keys they do not know."""
-    skill = MemorySkillConfig.model_validate({'name': 's', 'unknown': 1})
-    assert 'unknown' not in skill.to_metadata_payload()
-
-
-def test_session_execution_patch_drops_unset_fields() -> None:
-    """Only set execution fields reach the metadata patch."""
-    assert SessionExecutionConfig(agent_id='a', timeout=1.5).to_metadata_patch() == {
-        'agent_id': 'a',
-        'timeout': 1.5,
-    }
-    assert SessionExecutionConfig().to_metadata_patch() == {}
+def test_memory_retrieval_floor_is_a_similarity_between_zero_and_one() -> None:
+    """The relevance floor is bounded like the similarity it filters on."""
+    assert MemoryRetrievalConfig(insight_relevance_floor=0.0).insight_relevance_floor == 0.0
     with pytest.raises(ValidationError) as excinfo:
-        _ = SessionExecutionConfig(timeout=-1)
-    assert _errors(excinfo) == [(('timeout',), 'Input should be greater than or equal to 0')]
-
-
-def test_session_orchestration_patch_renames_keys() -> None:
-    """Orchestration fields map to their v2 metadata names."""
-    config = SessionOrchestrationConfig(
-        mode='hybrid',
-        final_output_mode='supervised',
-        allow_followup_actions=False,
-        stop_strategy='max_cycles',
-        allow_reevaluate_loop=True,
-        max_cycles=4,
-    )
-    assert config.to_metadata_patch() == {
-        'orchestration_mode': 'hybrid',
-        'final_output_mode': 'supervised',
-        'allow_followup_actions': False,
-        'stop_strategy': 'max_cycles',
-        'allow_reevaluate_loop': True,
-        'max_orchestration_cycles': 4,
-    }
-    assert SessionOrchestrationConfig().to_metadata_patch() == {}
-    with pytest.raises(ValidationError) as excinfo:
-        _ = SessionOrchestrationConfig(max_cycles=0)
-    assert _errors(excinfo) == [(('max_cycles',), 'Input should be greater than 0')]
-
-
-def test_structured_output_configuration_and_patch() -> None:
-    """Structured output is configured when either field is set."""
-    assert StructuredOutputConfig().is_configured() is False
-    assert StructuredOutputConfig().to_metadata_patch() == {}
-    assert StructuredOutputConfig(enabled=False).is_configured() is True
-    assert StructuredOutputConfig(model='Answer').is_configured() is True
-    assert StructuredOutputConfig(enabled=True, model='Answer').to_metadata_patch() == {
-        'enabled': True,
-        'model': 'Answer',
-    }
-
-
-def test_swarm_config_is_configured_only_beyond_defaults() -> None:
-    """Default-valued swarm fields do not count as configuration."""
-    assert SwarmConfig().is_configured() is False
-    assert SwarmConfig(swarm_has_final_tool=False).is_configured() is False
-    assert SwarmConfig(swarm_has_final_tool=True).is_configured() is True
-    assert SwarmConfig(swarm_id='s').is_configured() is True
-
-
-def test_swarm_config_patch_keeps_defaults_and_drops_none() -> None:
-    """The swarm patch dumps every non-None field, including defaults."""
-    config = SwarmConfig(
-        swarm_id='s-1',
-        agent_roster=[SwarmAgentConfig(agent_id='a-1', name='Analyst')],
-        agent_invocation_tool_map={'a-1': 'tool-1'},
-    )
-    assert config.to_metadata_patch() == {
-        'swarm_id': 's-1',
-        'agent_roster': [
-            {
-                'agent_id': 'a-1',
-                'name': 'Analyst',
-                'use_as_final_output': False,
-                'has_final_tool': False,
-                'invokes_via_dependency': [],
-                'memory_defined_skills': [],
-                'memory_bound_resources': [],
-            },
-        ],
-        'agent_invocation_tool_map': {'a-1': 'tool-1'},
-        'swarm_has_final_tool': False,
-    }
+        _ = MemoryRetrievalConfig(insight_relevance_floor=1.5)
+    assert _errors(excinfo) == [
+        (('insight_relevance_floor',), 'Input should be less than or equal to 1'),
+    ]
 
 
 def test_system_tools_patch_renames_keys() -> None:

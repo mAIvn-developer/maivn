@@ -23,9 +23,7 @@ if TYPE_CHECKING:
 
 
 EnvironmentBuilder = Callable[..., Client | MaivnConfiguration]
-_DEFAULT_TOOL_EXECUTION_TIMEOUT = 900.0
-_DEFAULT_DEPENDENCY_WAIT_TIMEOUT = 300.0
-_DEFAULT_TOTAL_EXECUTION_TIMEOUT = 7200.0
+_DEFAULT_TOOL_EXECUTION_TIMEOUT = 600.0
 
 
 def _client_config(result: Client | MaivnConfiguration) -> ClientConfig:
@@ -123,8 +121,6 @@ def test_compat_configuration_preserves_client_config_options() -> None:
     """A configured compatibility object keeps every request-capable client setting."""
     timeout_seconds = 12
     tool_execution_timeout = 45
-    dependency_wait_timeout = 46
-    total_execution_timeout = 47
     compatibility = ConfigurationBuilder.from_environment(
         api_key='compat-key',
         project_id='project-1',
@@ -132,8 +128,6 @@ def test_compat_configuration_preserves_client_config_options() -> None:
         timeout_seconds=timeout_seconds,
         thread_id='thread-1',
         tool_execution_timeout=tool_execution_timeout,
-        dependency_wait_timeout=dependency_wait_timeout,
-        total_execution_timeout=total_execution_timeout,
     )
 
     client = ClientBuilder.from_configuration(compatibility)
@@ -144,8 +138,6 @@ def test_compat_configuration_preserves_client_config_options() -> None:
     assert client.config.timeout_seconds == timeout_seconds
     assert client.config.thread_id == 'thread-1'
     assert client.config.tool_execution_timeout == tool_execution_timeout
-    assert client.config.dependency_wait_timeout == dependency_wait_timeout
-    assert client.config.total_execution_timeout == total_execution_timeout
 
 
 def test_partial_compat_configuration_keeps_legacy_defaults(
@@ -159,8 +151,6 @@ def test_partial_compat_configuration_keeps_legacy_defaults(
 
     assert client_config.base_url_text == 'https://api.maivn.io'
     assert client_config.tool_execution_timeout == _DEFAULT_TOOL_EXECUTION_TIMEOUT
-    assert client_config.dependency_wait_timeout == _DEFAULT_DEPENDENCY_WAIT_TIMEOUT
-    assert client_config.total_execution_timeout == _DEFAULT_TOTAL_EXECUTION_TIMEOUT
 
 
 def test_compat_configuration_without_plane_overrides_uses_one_entry_point(

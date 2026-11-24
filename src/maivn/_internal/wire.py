@@ -122,6 +122,7 @@ def run_config_payload(options: RunOptions) -> JsonObject:
     if options.planning is not None:
         payload['planning'] = options.planning.model_dump(mode='json', exclude_none=True)
     _set_optional(payload, 'origin', options.origin)
+    _set_optional(payload, 'max_cycles', options.max_cycles)
     return payload
 
 
@@ -165,18 +166,24 @@ def invocation_options(
     private_data: Mapping[object, object] | None,
     force_final_tool: bool,
     swarm_members: Sequence[object] = (),
+    tool_timeout_seconds: float | None = None,
 ) -> JsonObject:
-    """Build invocation-local tool and private-data wire fields."""
+    """Build invocation-local tool and private-data wire fields.
+
+    ``tool_timeout_seconds`` is the run's resolved tool timeout; every tool spec,
+    a delegate's included, carries it as ``timeout_ms``.
+    """
     if not tools and not private_data and not force_final_tool:
         return execution_control_payload(tools, swarm_members)
+    timeout_ms = tool_timeout_ms(tool_timeout_seconds)
     payload: JsonObject = {}
     if tools:
-        payload['tools'] = [_function_tool_spec(tool) for tool in tools]
+        payload['tools'] = [_function_tool_spec(tool, timeout_ms=timeout_ms) for tool in tools]
         payload.update(execution_control_payload(tools, swarm_members))
         final_tool_ids = [tool.name for tool in tools if tool.final_tool]
         if final_tool_ids:
             payload['final_tool_ids'] = final_tool_ids
-        payload.update(_agent_delegation(tools))
+        payload.update(_agent_delegation(tools, timeout_ms=timeout_ms))
     if private_data:
         payload['private_data'] = {str(key): value for key, value in private_data.items()}
     if force_final_tool:
@@ -188,6 +195,7 @@ def _agent_delegation(
     tools: Sequence[ToolMetadata],
     *,
     ancestors: tuple[int, ...] = (),
+    timeout_ms: int | None = None,
 ) -> JsonObject:
     """Build the agents this run may delegate to, and the tool arguments they satisfy.
 
@@ -206,7 +214,7 @@ def _agent_delegation(
             agent = dependency.agent_ref
             name = _agent_name(agent, dependency.agent_id)
             if name not in agents:
-                agents[name] = _agent_spec(agent, name, ancestors=ancestors)
+                agents[name] = _agent_spec(agent, name, ancestors=ancestors, timeout_ms=timeout_ms)
             edges.append(
                 {
                     'tool_id': tool.name,
@@ -272,6 +280,7 @@ def _agent_spec(
     name: str,
     *,
     ancestors: tuple[int, ...] = (),
+    timeout_ms: int | None = None,
 ) -> JsonObject:
     path = _agent_path(agent, ancestors)
     spec: JsonObject = {'name': name}
@@ -294,8 +303,8 @@ def _agent_spec(
         # The specs travel whole: the server runs the delegate, and tool ids alone name
         # tools the server has never seen - which is how a delegate once arrived with an
         # empty tool list.
-        spec['tools'] = [_function_tool_spec(tool) for tool in compiled]
-        spec.update(_agent_delegation(compiled, ancestors=path))
+        spec['tools'] = [_function_tool_spec(tool, timeout_ms=timeout_ms) for tool in compiled]
+        spec.update(_agent_delegation(compiled, ancestors=path, timeout_ms=timeout_ms))
         final_tool_ids = [tool.name for tool in compiled if tool.final_tool]
         if final_tool_ids:
             spec['final_tool_ids'] = final_tool_ids
@@ -335,7 +344,11 @@ def _peer_dependencies(agent: object) -> list[JsonObject]:
     return dependencies
 
 
-def swarm_roster_payload(members: Sequence[object]) -> JsonObject:
+def swarm_roster_payload(
+    members: Sequence[object],
+    *,
+    tool_timeout_seconds: float | None = None,
+) -> JsonObject:
     """Build the swarm roster wire fields: every member as an executable agent spec.
 
     The server plans over this roster and runs each planned member as a child session.
@@ -344,10 +357,11 @@ def swarm_roster_payload(members: Sequence[object]) -> JsonObject:
     """
     if not members:
         return {}
+    timeout_ms = tool_timeout_ms(tool_timeout_seconds)
     agents: list[JsonObject] = []
     for index, member in enumerate(members):
         name = _agent_name(member, f'member-{index + 1}')
-        agents.append(_agent_spec(member, name))
+        agents.append(_agent_spec(member, name, timeout_ms=timeout_ms))
     return {'agents': agents, 'swarm_roster': True}
 
 
@@ -443,17 +457,26 @@ def delegate_tools(tools: Sequence[ToolMetadata]) -> list[ToolMetadata]:
 # configured budget is clamped rather than sent whole - an over-cap value is rejected
 # with 422 before the run starts.
 _MAX_CONTRACT_TIMEOUT_MS = 600_000
-_TOOL_TIMEOUT_MS = min(int(DEFAULT_TOOL_EXECUTION_TIMEOUT * 1000), _MAX_CONTRACT_TIMEOUT_MS)
 
 
-def _function_tool_spec(tool: ToolMetadata) -> JsonObject:
+def tool_timeout_ms(seconds: float | None) -> int:
+    """Return the wire tool timeout for a configured budget in seconds.
+
+    ``None`` means the SDK default. The result is clamped to the contract range,
+    1 to 600,000 milliseconds.
+    """
+    budget = DEFAULT_TOOL_EXECUTION_TIMEOUT if seconds is None else seconds
+    return max(1, min(int(budget * 1000), _MAX_CONTRACT_TIMEOUT_MS))
+
+
+def _function_tool_spec(tool: ToolMetadata, *, timeout_ms: int | None = None) -> JsonObject:
     labels = registration_safety_labels(tool.metadata)
     payload: JsonObject = {
         'tool_id': tool.name,
         'namespace': 'sdk',
         'version': 'v1',
         'idempotency': 'non_idempotent' if tool.metadata.get('destructive') else 'unknown',
-        'timeout_ms': _TOOL_TIMEOUT_MS,
+        'timeout_ms': tool_timeout_ms(None) if timeout_ms is None else timeout_ms,
         'kind': 'function',
         'name': tool.name,
         'description': tool.description or f'Execute {tool.name}.',
@@ -862,4 +885,5 @@ __all__ = [
     'skill_selection_payload',
     'swarm_member_tools',
     'swarm_roster_payload',
+    'tool_timeout_ms',
 ]

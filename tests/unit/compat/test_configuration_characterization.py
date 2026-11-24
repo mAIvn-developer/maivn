@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import contextvars
 
+import pytest
+from pydantic import ValidationError
+
 from maivn import MaivnConfiguration, get_configuration
 from maivn._internal.compat.configuration import set_configuration
 
@@ -34,25 +37,20 @@ def test_set_configuration_replaces_the_context_value_only() -> None:
 
 
 def test_to_dict_dumps_defaults_and_drops_unset_values() -> None:
-    """``to_dict`` is the JSON dump without None values; unknown keys are ignored."""
-    config = MaivnConfiguration.from_dict({'server': {'project_id': 'prj-1'}, 'legacy': True})
+    """``to_dict`` is the JSON dump without None values."""
+    config = MaivnConfiguration.from_dict({'server': {'project_id': 'prj-1'}})
     assert config.to_dict() == {
         'server': {
             'base_url': 'https://api.maivn.io',
-            'mock_base_url': 'https://api.maivn.io',
             'timeout_seconds': 30.0,
-            'max_retries': 3,
-            'deployment_timezone': 'UTC',
             'project_id': 'prj-1',
         },
-        'execution': {
-            'default_timeout_seconds': 30.0,
-            'pending_event_timeout_seconds': 30.0,
-            'max_parallel_tools': 8,
-            'enable_background_execution': False,
-            'tool_execution_timeout_seconds': 30.0,
-            'dependency_wait_timeout_seconds': 30.0,
-        },
+        'execution': {'tool_execution_timeout_seconds': 600.0},
         'security': {},
-        'logging': {'level': 'INFO', 'enable_timing_logs': False},
     }
+
+
+def test_unknown_keys_are_refused_rather_than_ignored() -> None:
+    """A key with no reader fails, so a typo or a removed setting cannot pass silently."""
+    with pytest.raises(ValidationError):
+        _ = MaivnConfiguration.from_dict({'server': {'project_id': 'prj-1'}, 'legacy': True})

@@ -6,6 +6,7 @@ the public `/v1` route surface.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -16,6 +17,13 @@ from urllib.parse import quote
 import httpx
 from maivn_contracts.runtime.customer_scope import memory_owner_user_id
 
+from maivn._internal.compat.logging import get_logger
+from maivn._internal.concurrent_jobs import (
+    CONCURRENT_JOBS_ERROR_CODE,
+    DEFAULT_CONCURRENT_JOBS_WAIT_SECONDS,
+    ConcurrentJobsLimitError,
+    concurrent_jobs_wait,
+)
 from maivn._internal.errors import MaivnHTTPError
 from maivn._internal.plan_limits import PLAN_LIMIT_ERROR_CODE, PlanLimitExceededError
 from maivn._internal.tls import tls_context
@@ -32,6 +40,8 @@ if TYPE_CHECKING:
 JsonObject: TypeAlias = dict[str, Any]
 JsonValue: TypeAlias = JsonObject | list[Any] | str | int | float | bool | None
 HTTP_ERROR_MIN_STATUS = 400
+# Looked up at call time so tests can record waits instead of sleeping.
+_sleep = asyncio.sleep
 
 
 class AsyncTransport(Protocol):
@@ -77,7 +87,7 @@ class HttpJsonClient:
         """Return the configured service origin."""
         return self._base_url
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - keyword-only transport settings.
         self,
         *,
         base_url: str,
@@ -85,9 +95,15 @@ class HttpJsonClient:
         timeout_seconds: float,
         transport: httpx.AsyncBaseTransport | None = None,
         tracing: SdkTracing | None = None,
+        run_start_wait_seconds: float = DEFAULT_CONCURRENT_JOBS_WAIT_SECONDS,
     ) -> None:
-        """Create an async JSON client wrapper."""
+        """Create an async JSON client wrapper.
+
+        ``run_start_wait_seconds`` is the total time `post_run_start` may spend
+        waiting out concurrent-job refusals before it raises.
+        """
         self._base_url = base_url
+        self._run_start_wait_seconds = run_start_wait_seconds
         self._api_key = api_key
         self._timeout_seconds = timeout_seconds
         self._transport = transport
@@ -107,6 +123,7 @@ class HttpJsonClient:
             timeout_seconds=self._timeout_seconds,
             transport=self._transport,
             tracing=self._tracing,
+            run_start_wait_seconds=self._run_start_wait_seconds,
         )
         client._memory_subject = subject
         return client
@@ -137,6 +154,34 @@ class HttpJsonClient:
         async with self._request_client() as client:
             response = await client.post(path, json=payload, headers=self._headers())
             return _response_object(response)
+
+    async def post_run_start(self, path: str, payload: JsonObject) -> JsonObject:
+        """POST a request that starts or resumes a run, waiting out concurrent-job refusals.
+
+        Used for run starts and for answers that resume a paused run (approvals and
+        interrupt responses). A request refused because too many runs are in
+        progress admitted and recorded nothing, so the same request is sent again
+        after the wait the platform asked for (else 5 seconds, kept within 1..30).
+        When the next wait would take the total past the wait budget, the refusal
+        is raised. Every other answer,
+        including every other 429, is returned or raised as `post` would.
+        """
+        waited = 0.0
+        while True:
+            try:
+                return await self.post(path, payload)
+            except ConcurrentJobsLimitError as refusal:  # noqa: PERF203 - one per network attempt.
+                wait = concurrent_jobs_wait(refusal)
+                if waited + wait > self._run_start_wait_seconds:
+                    raise
+                get_logger().info(
+                    'Concurrent job limit reached (%s of %s in progress); retrying in %d seconds.',
+                    _shown(refusal.in_progress),
+                    _shown(refusal.limit),
+                    wait,
+                )
+                await _sleep(wait)
+                waited += wait
 
     async def post_bytes(self, path: str, payload: JsonObject) -> HttpBinaryResponse:
         """POST an exact JSON selection and return authenticated binary content."""
@@ -323,7 +368,13 @@ def _raise_for_status(response: httpx.Response) -> None:
     if response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY and _rejects_await_for(fields):
         reason = _AWAIT_FOR_UNSUPPORTED
     retry_after = body.get('retry_after') if body is not None else None
-    error_type = PlanLimitExceededError if code == PLAN_LIMIT_ERROR_CODE else MaivnHTTPError
+    error_type: type[MaivnHTTPError] = MaivnHTTPError
+    if code == PLAN_LIMIT_ERROR_CODE:
+        error_type = PlanLimitExceededError
+    elif code == CONCURRENT_JOBS_ERROR_CODE:
+        error_type = ConcurrentJobsLimitError
+        if not isinstance(retry_after, int):
+            retry_after = _header_seconds(response.headers.get('retry-after'))
     # Typed here, at the one place every non-2xx response passes through, so no
     # caller has to remember to inspect `code` before deciding whether to retry.
     # The status is carried through unchanged -- a classification, not a rewrite.
@@ -377,6 +428,17 @@ def _error_body(response: httpx.Response) -> JsonObject | None:
     if isinstance(value, dict):
         return cast('JsonObject', value)
     return None
+
+
+def _header_seconds(value: str | None) -> int | None:
+    """Read a Retry-After header given in whole seconds; a date form is ignored."""
+    if value is None or not value.strip().isdigit():
+        return None
+    return int(value.strip())
+
+
+def _shown(value: int | None) -> str:
+    return '?' if value is None else str(value)
 
 
 def _string_field(value: JsonObject | None, key: str) -> str | None:

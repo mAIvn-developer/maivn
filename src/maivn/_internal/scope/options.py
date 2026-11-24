@@ -10,7 +10,6 @@ from maivn._internal.compat.options import (
     MemoryConfig,
     ModelChoice,
     ModelConfig,
-    SessionOrchestrationConfig,
     SystemToolsConfig,
 )
 from maivn._internal.compat.tooling import compile_tool_metadata
@@ -59,6 +58,22 @@ def messages_with_system_prompt(
 
 
 _MODEL_FIELDS = frozenset({'model', 'model_directive'})
+# The contract range for RunConfig.max_cycles; the platform caps a run at 20.
+_MAX_CYCLES_RANGE = range(1, 1001)
+
+
+def checked_max_cycles(value: object, owner: str = 'max_cycles') -> int | None:
+    """Return a valid cycle cap or None, refusing anything outside 1 to 1000.
+
+    Checked where it is set, because scope and per-call values reach the run
+    options by copy, which skips model validation.
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or value not in _MAX_CYCLES_RANGE:
+        message = f'{owner} must be a whole number from 1 to 1000; got {value!r}'
+        raise ValueError(message)
+    return value
 
 
 def _model_options(options: RunOptions | None, model: str) -> RunOptions:
@@ -90,10 +105,10 @@ def scope_options(
     reasoning: ReasoningEffort | None = None,
     routing_preference: RoutingPreference | None = None,
     system_tools_config: SystemToolsConfig | None = None,
-    orchestration_config: SessionOrchestrationConfig | None = None,
     stream_response: bool | None = None,
     timeout: float | None = None,
-    max_results: int | None = None,
+    max_cycles: int | None = None,
+    default_max_cycles: int | None = None,
     origin: str | None = None,
 ) -> RunOptions:
     """Resolve one scope invocation's run options from scope state and call overrides."""
@@ -118,17 +133,19 @@ def scope_options(
                 ('routing_preference', routing_preference),
                 ('stream_response', stream_response),
                 ('timeout', timeout),
-                ('max_results', max_results),
+                ('max_cycles', checked_max_cycles(max_cycles)),
             )
             if value is not None
         },
     )
+    # The scope's cap fills in only when neither the call nor its options set one.
+    if max_cycles is None and resolved.max_cycles is None and default_max_cycles is not None:
+        updates['max_cycles'] = checked_max_cycles(default_max_cycles)
     _update_model_choice(updates, model)
     _update_config_patches(
         updates,
         memory_config=memory_config,
         system_tools_config=system_tools_config,
-        orchestration_config=orchestration_config,
     )
     merged_skill_ids = tuple(dict.fromkeys((*resolved.attached_skill_ids, *attached_skill_ids)))
     if merged_skill_ids:
@@ -185,6 +202,13 @@ def _memory_policy_payload(config: MemoryConfig) -> JsonObject:
                 if retrieval is not None and retrieval.graph_injection_max_count is not None
                 else {}
             ),
+            # Sent only when set, so a run that leaves it alone keeps the platform's
+            # floor and works against a platform that predates the field.
+            **(
+                {'minimum_similarity': retrieval.insight_relevance_floor}
+                if retrieval is not None and retrieval.insight_relevance_floor is not None
+                else {}
+            ),
         },
         'skill_extraction': {
             'enabled': (
@@ -232,7 +256,6 @@ def _update_config_patches(
     *,
     memory_config: MemoryConfig | None,
     system_tools_config: SystemToolsConfig | None,
-    orchestration_config: SessionOrchestrationConfig | None,
 ) -> None:
     """Apply non-empty config metadata patches to the pending option updates."""
     if memory_config is not None:
@@ -241,10 +264,6 @@ def _update_config_patches(
         system_tools_payload = system_tools_config.to_metadata_patch()
         if system_tools_payload:
             updates['system_tools_config'] = system_tools_payload
-    if orchestration_config is not None:
-        orchestration_payload = orchestration_config.to_metadata_patch()
-        if orchestration_payload:
-            updates['orchestration_config'] = orchestration_payload
 
 
 @dataclass(frozen=True, slots=True)

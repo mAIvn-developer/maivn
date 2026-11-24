@@ -7,13 +7,9 @@ from typing import TYPE_CHECKING
 
 from maivn._internal.compat.options import (
     MemoryConfig,
-    SessionOrchestrationConfig,
     SystemToolsConfig,
 )
-from maivn._internal.scope.normalization import (
-    coerce_orchestration_config,
-    coerce_system_tools_config,
-)
+from maivn._internal.scope.normalization import coerce_system_tools_config
 from maivn._internal.scope.options import scope_options
 
 if TYPE_CHECKING:
@@ -29,29 +25,28 @@ if TYPE_CHECKING:
 
 
 def merge_system_tools_config(
-    defaults: object, override: object = None, *, allow_private: bool = False
+    defaults: object,
+    override: object = None,
+    *,
+    allow_private: bool = False,
+    allow_private_override: bool | None = None,
 ) -> SystemToolsConfig:
-    """Resolve both scope types' system-tool defaults without mutating either input."""
+    """Resolve both scope types' system-tool defaults without mutating either input.
+
+    ``allow_private`` is the scope's switch. ``allow_private_override`` is the
+    per-call switch: when set it wins over the scope's and over any
+    ``allow_private_data`` in either system-tools config.
+    """
     base = coerce_system_tools_config(defaults)
     if allow_private:
         base = base.model_copy(update={'allow_private_data': True})
-    if override is None:
-        return base
-    payload = base.model_dump(exclude_none=True)
-    payload.update(coerce_system_tools_config(override).model_dump(exclude_none=True))
-    return SystemToolsConfig.model_validate(payload)
-
-
-def merge_orchestration_config(
-    defaults: object, override: object = None
-) -> SessionOrchestrationConfig:
-    """Resolve the orchestration defaults shared by agent and swarm execution."""
-    base = coerce_orchestration_config(defaults)
-    if override is None:
-        return base
-    payload = base.model_dump(exclude_none=True)
-    payload.update(coerce_orchestration_config(override).model_dump(exclude_none=True))
-    return SessionOrchestrationConfig.model_validate(payload)
+    if override is not None:
+        payload = base.model_dump(exclude_none=True)
+        payload.update(coerce_system_tools_config(override).model_dump(exclude_none=True))
+        base = SystemToolsConfig.model_validate(payload)
+    if allow_private_override is not None:
+        base = base.model_copy(update={'allow_private_data': allow_private_override})
+    return base
 
 
 @dataclass(frozen=True, slots=True)
@@ -64,10 +59,9 @@ class ScopeDefaults:
     attached_skill_ids: list[str]
     auto_skills: AutoSkills | None
     resolve_memory: Callable[[object], MemoryConfig | None]
-    resolve_system_tools: Callable[[object], SystemToolsConfig]
-    resolve_orchestration: Callable[[object], SessionOrchestrationConfig]
+    resolve_system_tools: Callable[..., SystemToolsConfig]
     timeout: float | None = None
-    max_results: int | None = None
+    max_cycles: int | None = None
 
     def options(  # noqa: PLR0913 - mirrors existing public run overrides without changing them.
         self,
@@ -79,7 +73,8 @@ class ScopeDefaults:
         reasoning: ReasoningEffort | None = None,
         routing_preference: RoutingPreference | None = None,
         system_tools_config: SystemToolsConfig | Mapping[str, object] | None = None,
-        orchestration_config: SessionOrchestrationConfig | Mapping[str, object] | None = None,
+        allow_private_in_system_tools: bool | None = None,
+        max_cycles: int | None = None,
         stream_response: bool | None = None,
         origin: str | None = None,
     ) -> RunOptions:
@@ -96,10 +91,12 @@ class ScopeDefaults:
             memory_config=self.resolve_memory(memory_config),
             reasoning=reasoning,
             routing_preference=routing_preference,
-            system_tools_config=self.resolve_system_tools(system_tools_config),
-            orchestration_config=self.resolve_orchestration(orchestration_config),
+            system_tools_config=self.resolve_system_tools(
+                system_tools_config, allow_private=allow_private_in_system_tools
+            ),
             stream_response=stream_response,
             timeout=self.timeout,
-            max_results=self.max_results,
+            max_cycles=max_cycles,
+            default_max_cycles=self.max_cycles,
             origin=origin,
         )

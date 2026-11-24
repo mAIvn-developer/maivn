@@ -297,7 +297,7 @@ wheels = [
 
 [[package]]
 name = "maivn"
-version = "2.8.2"
+version = "3.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "croniter" },
@@ -367,7 +367,7 @@ dev = [
 
 [[package]]
 name = "maivn-contracts"
-version = "0.1.6"
+version = "0.1.7"
 source = { editable = "../maivn-contracts" }
 dependencies = [
     { name = "jsonschema" },

@@ -186,3 +186,27 @@ def test_agent_reports_a_broken_environment_selected_key_file(
     monkeypatch.setenv('MAIVN_API_KEY_FILE', str(tmp_path / 'missing-key'))
     with pytest.raises(ConfigurationError, match='API key file'):
         Agent(name='broken-config')
+
+
+@pytest.mark.parametrize('pasted', ['pasted-key\n', '  pasted-key\r\n', '\tpasted-key '])
+def test_whitespace_around_a_pasted_key_is_trimmed(
+    monkeypatch: pytest.MonkeyPatch,
+    pasted: str,
+) -> None:
+    """A key copied with its line ending must not reach the request header."""
+    monkeypatch.delenv('MAIVN_API_KEY', raising=False)
+    assert Client(api_key=pasted).config.api_key == 'pasted-key'
+    assert ClientConfig(api_key=pasted).api_key == 'pasted-key'
+    monkeypatch.setenv('MAIVN_API_KEY', pasted)
+    assert Client().config.api_key == 'pasted-key'
+
+
+def test_a_key_with_whitespace_inside_fails_without_echoing_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two keys pasted together are refused before any request, and never printed."""
+    monkeypatch.delenv('MAIVN_API_KEY', raising=False)
+    with pytest.raises(ConfigurationError, match='API key') as error:
+        Client(api_key='first-key\nsecond-key')
+    assert 'first-key' not in str(error.value)
+    assert 'second-key' not in str(error.value)

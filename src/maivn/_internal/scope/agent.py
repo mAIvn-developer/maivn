@@ -24,7 +24,6 @@ from maivn._internal.compat.invocation import (
 )
 from maivn._internal.compat.options import (
     MemoryConfig,
-    SessionOrchestrationConfig,
     SystemToolsConfig,
 )
 from maivn._internal.compat.tooling import (
@@ -36,6 +35,11 @@ from maivn._internal.compat.tooling import (
     toolify_builder_for_scope,
 )
 from maivn._internal.errors import MissingCredentialError
+from maivn._internal.removed_settings import (
+    REMOVED_CALL_SETTINGS,
+    REMOVED_SCOPE_SETTINGS,
+    refuse_removed_keywords,
+)
 from maivn._internal.reporting.terminal_reporter.factory import create_reporter
 from maivn._internal.scope.execution_hooks import (
     ainvoke_with_scope_hooks,
@@ -48,7 +52,6 @@ from maivn._internal.scope.followup import FollowupInvocationBuilder
 from maivn._internal.scope.normalization import (
     coerce_memory_config,
     coerce_optional_memory_config,
-    coerce_orchestration_config,
     coerce_system_tools_config,
     normalize_mcp_servers,
     normalize_private_data,
@@ -59,13 +62,13 @@ from maivn._internal.scope.normalization import (
     register_initial_tools,
 )
 from maivn._internal.scope.options import (
+    checked_max_cycles,
     messages_with_system_prompt,
     plan_structured_output,
     response_with_thread_id,
 )
 from maivn._internal.scope.preparation import (
     ScopeDefaults,
-    merge_orchestration_config,
     merge_system_tools_config,
 )
 from maivn._internal.scope.resource_binding import aregister_scope_resources_once
@@ -160,14 +163,12 @@ class Agent:
     base_url: str | None = None
     client: Client | None = None
     timeout: float | None = None
-    max_results: int | None = None
     model: str = DEFAULT_MODEL
     memory_config: MemoryConfig | Mapping[str, object] | None = None
     private_data: Mapping[object, object] | Sequence[PrivateData | Mapping[str, object]] | None = (
         None
     )
     system_tools_config: SystemToolsConfig | Mapping[str, object] | None = None
-    orchestration_config: SessionOrchestrationConfig | Mapping[str, object] | None = None
     allow_private_in_system_tools: bool = False
     use_as_final_output: bool = False
     included_nested_synthesis: bool | Literal['auto'] = 'auto'
@@ -182,6 +183,9 @@ class Agent:
     skill_sets: list[SkillSet] = field(default_factory=list)
     attached_skill_ids: list[str] = field(default_factory=list)
     mcp_servers: list[MCPServer] = field(default_factory=list)
+    # Caps each run's model-loop cycles; the platform never exceeds its own cap.
+    # Keyword-only so it does not shift the positional fields above.
+    max_cycles: int | None = field(default=None, kw_only=True)
     _auto_skills: AutoSkills | None = None
     _compiled_tools_cache: list[ToolMetadata] | None = None
     _compiled_hook_configuration: tuple[tuple[int, str, int, int], ...] | None = field(
@@ -194,13 +198,15 @@ class Agent:
     # Typed `object` to match that duck-typed walk and to keep the swarm module,
     # which already imports this one, out of this module's imports.
     _parent_hook_scope: object | None = field(default=None, init=False, repr=False, compare=False)
+    # True when this agent built its own client, which close() may then release.
+    _owns_client: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Create a client when the caller did not inject one."""
         self.memory_config = coerce_memory_config(self.memory_config)
         self.private_data = normalize_private_data(self.private_data)
         self.system_tools_config = coerce_system_tools_config(self.system_tools_config)
-        self.orchestration_config = coerce_orchestration_config(self.orchestration_config)
+        self.max_cycles = checked_max_cycles(self.max_cycles, 'Agent max_cycles')
         self.tools = register_initial_tools(self.tools)
         self.skills = normalize_skill_specs(self.skills)
         self.resources = normalize_resource_specs(self.resources)
@@ -213,6 +219,7 @@ class Agent:
                     api_key_file=self.api_key_file,
                     base_url=self.base_url,
                 )
+                self._owns_client = True
             except MissingCredentialError as exc:
                 # Preserve the scope's existing missing-credential exception,
                 # while letting Client resolve the process environment first.
@@ -247,6 +254,7 @@ class Agent:
             native_batch=native_batch,
         )
 
+    @refuse_removed_keywords('Agent.invoke()', REMOVED_CALL_SETTINGS)
     def invoke(
         self,
         messages: SdkMessagesInput,
@@ -258,25 +266,24 @@ class Agent:
         verbose: bool = False,
         reasoning: ReasoningEffort | None = None,
         routing_preference: RoutingPreference | None = None,
-        metadata: Mapping[str, object] | None = None,
         memory_config: MemoryConfig | Mapping[str, object] | None = None,
         allow_private_in_system_tools: bool | None = None,
         model: RuntimeModelChoice | None = None,
         system_tools_config: SystemToolsConfig | Mapping[str, object] | None = None,
-        orchestration_config: SessionOrchestrationConfig | Mapping[str, object] | None = None,
+        max_cycles: int | None = None,
         stream_response: bool = False,
         options: RunOptions | None = None,
         origin: str | None = None,
     ) -> InvokeResponse:
         """Invoke this single-agent scope through the API.
 
-        ``metadata``, per-call ``memory_config``, and per-call
-        ``allow_private_in_system_tools`` are accepted for v1 source
-        compatibility. ``reasoning`` is forwarded as an invoke request field.
-        ``origin`` is a self-reported invoking client (e.g. ``"studio"``),
-        display/filter only.
+        Per-call ``memory_config``, ``system_tools_config``,
+        ``allow_private_in_system_tools`` and ``max_cycles`` override the agent's
+        own values for this run. ``max_cycles`` caps the model-loop cycles; the
+        platform never runs more than its own cap of 20. ``reasoning`` is
+        forwarded as an invoke request field. ``origin`` is a self-reported
+        invoking client (e.g. ``"studio"``), display/filter only.
         """
-        _ = (metadata, allow_private_in_system_tools)
         resolved_force_final_tool = resolve_force_final_tool(
             default=self.force_final_tool,
             call_value=force_final_tool,
@@ -295,7 +302,8 @@ class Agent:
             model=model,
             memory_config=memory_config,
             system_tools_config=system_tools_config,
-            orchestration_config=orchestration_config,
+            allow_private_in_system_tools=allow_private_in_system_tools,
+            max_cycles=max_cycles,
             stream_response=stream_response,
             origin=origin,
         )
@@ -363,6 +371,7 @@ class Agent:
             ),
         )
 
+    @refuse_removed_keywords('Agent.ainvoke()', REMOVED_CALL_SETTINGS)
     async def ainvoke(
         self,
         messages: SdkMessagesInput,
@@ -374,18 +383,16 @@ class Agent:
         verbose: bool = False,
         reasoning: ReasoningEffort | None = None,
         routing_preference: RoutingPreference | None = None,
-        metadata: Mapping[str, object] | None = None,
         memory_config: MemoryConfig | Mapping[str, object] | None = None,
         allow_private_in_system_tools: bool | None = None,
         model: RuntimeModelChoice | None = None,
         system_tools_config: SystemToolsConfig | Mapping[str, object] | None = None,
-        orchestration_config: SessionOrchestrationConfig | Mapping[str, object] | None = None,
+        max_cycles: int | None = None,
         stream_response: bool = False,
         options: RunOptions | None = None,
         origin: str | None = None,
     ) -> InvokeResponse:
         """Invoke this single-agent scope asynchronously through the API."""
-        _ = (metadata, allow_private_in_system_tools)
         resolved_force_final_tool = resolve_force_final_tool(
             default=self.force_final_tool,
             call_value=force_final_tool,
@@ -404,7 +411,8 @@ class Agent:
             model=model,
             memory_config=memory_config,
             system_tools_config=system_tools_config,
-            orchestration_config=orchestration_config,
+            allow_private_in_system_tools=allow_private_in_system_tools,
+            max_cycles=max_cycles,
             stream_response=stream_response,
             origin=origin,
         )
@@ -453,6 +461,7 @@ class Agent:
         )
         return coerce_structured_response(response, structured_output)
 
+    @refuse_removed_keywords('Agent.stream()', REMOVED_CALL_SETTINGS)
     def stream(
         self,
         messages: SdkMessagesInput,
@@ -464,18 +473,16 @@ class Agent:
         verbose: bool = False,
         reasoning: ReasoningEffort | None = None,
         routing_preference: RoutingPreference | None = None,
-        metadata: Mapping[str, object] | None = None,
         memory_config: MemoryConfig | Mapping[str, object] | None = None,
         allow_private_in_system_tools: bool | None = None,
         model: RuntimeModelChoice | None = None,
         system_tools_config: SystemToolsConfig | Mapping[str, object] | None = None,
-        orchestration_config: SessionOrchestrationConfig | Mapping[str, object] | None = None,
+        max_cycles: int | None = None,
         stream_response: bool = False,
         options: RunOptions | None = None,
         origin: str | None = None,
     ) -> Generator[StreamEvent, None, None]:
         """Stream this single-agent scope through the API."""
-        _ = (metadata, allow_private_in_system_tools)
         resolved_force_final_tool = resolve_force_final_tool(
             default=self.force_final_tool,
             call_value=force_final_tool,
@@ -494,7 +501,8 @@ class Agent:
             model=model,
             memory_config=memory_config,
             system_tools_config=system_tools_config,
-            orchestration_config=orchestration_config,
+            allow_private_in_system_tools=allow_private_in_system_tools,
+            max_cycles=max_cycles,
             stream_response=stream_response,
             origin=origin,
         )
@@ -519,6 +527,7 @@ class Agent:
         )
         return reported_stream(events, create_reporter()) if verbose else events
 
+    @refuse_removed_keywords('Agent.astream()', REMOVED_CALL_SETTINGS)
     async def astream(
         self,
         messages: SdkMessagesInput,
@@ -530,19 +539,17 @@ class Agent:
         verbose: bool = False,
         reasoning: ReasoningEffort | None = None,
         routing_preference: RoutingPreference | None = None,
-        metadata: Mapping[str, object] | None = None,
         memory_config: MemoryConfig | Mapping[str, object] | None = None,
         allow_private_in_system_tools: bool | None = None,
         model: RuntimeModelChoice | None = None,
         system_tools_config: SystemToolsConfig | Mapping[str, object] | None = None,
-        orchestration_config: SessionOrchestrationConfig | Mapping[str, object] | None = None,
+        max_cycles: int | None = None,
         stream_response: bool = False,
         options: RunOptions | None = None,
         origin: str | None = None,
         cancel_on_close: bool = False,
     ) -> AsyncGenerator[StreamEvent, None]:
         """Stream this scope, optionally cancelling its invocation on nonterminal close."""
-        _ = (metadata, allow_private_in_system_tools)
         resolved_force_final_tool = resolve_force_final_tool(
             default=self.force_final_tool,
             call_value=force_final_tool,
@@ -562,7 +569,8 @@ class Agent:
             model=model,
             memory_config=memory_config,
             system_tools_config=system_tools_config,
-            orchestration_config=orchestration_config,
+            allow_private_in_system_tools=allow_private_in_system_tools,
+            max_cycles=max_cycles,
             stream_response=stream_response,
             origin=origin,
         )
@@ -742,6 +750,7 @@ class Agent:
             force_final_tool=self.force_final_tool,
         )
 
+    @refuse_removed_keywords('Agent.time_travel_thread_stream()', REMOVED_CALL_SETTINGS)
     def time_travel_thread_stream(
         self,
         thread_id: str,
@@ -758,7 +767,7 @@ class Agent:
         memory_config: MemoryConfig | Mapping[str, object] | None = None,
         model: RuntimeModelChoice | None = None,
         system_tools_config: SystemToolsConfig | Mapping[str, object] | None = None,
-        orchestration_config: SessionOrchestrationConfig | Mapping[str, object] | None = None,
+        max_cycles: int | None = None,
         options: RunOptions | None = None,
         origin: str | None = None,
     ) -> Generator[StreamEvent, None, None]:
@@ -781,7 +790,7 @@ class Agent:
             model=model,
             memory_config=memory_config,
             system_tools_config=system_tools_config,
-            orchestration_config=orchestration_config,
+            max_cycles=max_cycles,
             stream_response=True,
             origin=origin,
         )
@@ -803,6 +812,7 @@ class Agent:
         )
         return reported_stream(events, create_reporter()) if verbose else events
 
+    @refuse_removed_keywords('Agent.atime_travel_thread_stream()', REMOVED_CALL_SETTINGS)
     async def atime_travel_thread_stream(
         self,
         thread_id: str,
@@ -819,7 +829,7 @@ class Agent:
         memory_config: MemoryConfig | Mapping[str, object] | None = None,
         model: RuntimeModelChoice | None = None,
         system_tools_config: SystemToolsConfig | Mapping[str, object] | None = None,
-        orchestration_config: SessionOrchestrationConfig | Mapping[str, object] | None = None,
+        max_cycles: int | None = None,
         options: RunOptions | None = None,
         origin: str | None = None,
     ) -> AsyncGenerator[StreamEvent, None]:
@@ -842,7 +852,7 @@ class Agent:
             model=model,
             memory_config=memory_config,
             system_tools_config=system_tools_config,
-            orchestration_config=orchestration_config,
+            max_cycles=max_cycles,
             stream_response=True,
             origin=origin,
         )
@@ -1053,20 +1063,23 @@ class Agent:
             coerce_optional_memory_config(override),
         )
 
-    def resolve_system_tools_config(self, override: object = None) -> SystemToolsConfig:
-        """Merge the agent's system-tool defaults with an optional override."""
+    def resolve_system_tools_config(
+        self,
+        override: object = None,
+        *,
+        allow_private: bool | None = None,
+    ) -> SystemToolsConfig:
+        """Merge the agent's system-tool defaults with optional per-call values.
+
+        ``allow_private``, when set, wins over the agent's
+        ``allow_private_in_system_tools`` and any ``allow_private_data``.
+        """
         return merge_system_tools_config(
             self.system_tools_config,
             override,
             allow_private=self.allow_private_in_system_tools,
+            allow_private_override=allow_private,
         )
-
-    def resolve_orchestration_config(
-        self,
-        override: object = None,
-    ) -> SessionOrchestrationConfig:
-        """Merge the agent's orchestration defaults with an optional override."""
-        return merge_orchestration_config(self.orchestration_config, override)
 
     def add_skill(
         self,
@@ -1244,10 +1257,9 @@ class Agent:
             attached_skill_ids=self.attached_skill_ids,
             auto_skills=self._auto_skills,
             resolve_system_tools=self.resolve_system_tools_config,
-            resolve_orchestration=self.resolve_orchestration_config,
             resolve_memory=self.resolve_memory_config,
             timeout=self.timeout,
-            max_results=self.max_results,
+            max_cycles=self.max_cycles,
         )
 
     @property
@@ -1280,6 +1292,14 @@ class Agent:
 
     def _with_system_prompt(self, messages: SdkMessagesInput) -> list[Message]:
         return messages_with_system_prompt(messages, self.system_prompt)
+
+
+# A dataclass's __init__ is generated, so the removed-setting check wraps it here.
+setattr(  # noqa: B010 - replace the generated __init__ with its checked wrapper.
+    Agent,
+    '__init__',
+    refuse_removed_keywords('Agent()', REMOVED_SCOPE_SETTINGS)(Agent.__init__),
+)
 
 
 def _validate_agent_force_final_tool(

@@ -18,7 +18,7 @@ import httpx
 import pytest
 from pydantic import ValidationError
 
-from maivn import MCPAutoSetup, MCPServer, MCPSoftErrorHandling, ToolOverride
+from maivn import MCPAutoSetup, MCPServer
 from maivn._internal.compat.mcp import hide_tool_args_from_model
 
 if TYPE_CHECKING:
@@ -517,36 +517,12 @@ def test_hide_tool_args_from_model_leaves_unusable_schemas_alone() -> None:
     assert hide_tool_args_from_model(odd, frozenset({'a'})) is odd
 
 
-def test_tool_override_lookup_and_emptiness() -> None:
-    """Overrides are looked up by raw tool name; empty overrides report empty."""
-    override = ToolOverride(description='Quote a ticker')
-    server = MCPServer(name='srv', tool_overrides={'quote': override})
-    assert server.resolve_tool_override('quote') is override
-    assert server.resolve_tool_override('other') is None
-    assert MCPServer(name='srv').resolve_tool_override('quote') is None
-    assert ToolOverride().is_empty() is True
-    assert ToolOverride(tags=[], metadata={}, default_args={}, dependencies=()).is_empty() is True
-    assert override.is_empty() is False
-
-
-@pytest.mark.parametrize(
-    'override',
-    [
-        ToolOverride(name='n'),
-        ToolOverride(tags=('t',)),
-        ToolOverride(metadata={'k': 1}),
-        ToolOverride(always_execute=False),
-        ToolOverride(final_tool=False),
-        ToolOverride(default_args={'a': 1}),
-        ToolOverride(dependencies=('d',)),
-        ToolOverride(output_schema={}),
-        ToolOverride(before_execute=print),
-        ToolOverride(after_execute=print),
-    ],
-)
-def test_any_set_override_field_makes_it_non_empty(override: ToolOverride) -> None:
-    """Each override field on its own counts as configuration."""
-    assert override.is_empty() is False
+def test_servers_refuse_unknown_fields_instead_of_ignoring_them() -> None:
+    """A misspelt or removed setting fails rather than silently doing nothing."""
+    with pytest.raises(ValidationError):
+        _ = MCPServer.model_validate({'name': 'srv', 'tool_timeout': 5})
+    with pytest.raises(ValidationError):
+        _ = MCPAutoSetup.model_validate({'package': 'pkg', 'cwd': '.'})
 
 
 def test_auto_setup_refuses_an_empty_package_and_honours_a_custom_command() -> None:
@@ -558,21 +534,3 @@ def test_auto_setup_refuses_an_empty_package_and_honours_a_custom_command() -> N
     ]
     setup = MCPAutoSetup(package='pkg', uvx_command='/opt/uvx', args=['--x'])
     assert setup.resolve_command() == ('/opt/uvx', ['pkg', '--x'])
-
-
-def test_soft_error_handling_defaults_and_retry_floor() -> None:
-    """Soft-error handling is off by default and refuses negative retries."""
-    defaults = MCPSoftErrorHandling()
-    assert defaults.model_dump() == {
-        'enabled': False,
-        'keys': ['Note', 'Information', 'Error Message'],
-        'max_retries': 1,
-        'initial_backoff_seconds': 5.0,
-        'max_backoff_seconds': 60.0,
-    }
-    assert MCPSoftErrorHandling(max_retries=0).max_retries == 0
-    with pytest.raises(ValidationError) as excinfo:
-        _ = MCPSoftErrorHandling(max_retries=-1)
-    assert [(e['loc'], e['msg']) for e in excinfo.value.errors()] == [
-        (('max_retries',), 'Value error, max_retries must be >= 0'),
-    ]

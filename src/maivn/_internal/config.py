@@ -8,11 +8,29 @@ from __future__ import annotations
 import base64
 from pathlib import Path
 
-from pydantic import AnyUrl, BaseModel, ConfigDict, Field, SecretStr, StrictStr
+from pydantic import (
+    AnyUrl,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from maivn._internal.automatic_vault import LocalVaultConfig, VaultSetupError
+from maivn._internal.concurrent_jobs import (
+    DEFAULT_CONCURRENT_JOBS_WAIT_SECONDS,
+    MAX_CONCURRENT_JOBS_WAIT_SECONDS,
+)
 from maivn._internal.errors import ConfigurationError, MissingCredentialError
+from maivn._internal.removed_settings import (
+    REMOVED_CLIENT_SETTINGS,
+    refuse_removed_fields,
+    refuse_removed_keywords,
+)
 
 DEFAULT_BASE_URL = 'https://api.maivn.io'
 # The API origin of a platform running on this machine; the local terminal
@@ -23,9 +41,9 @@ LOCAL_BASE_URL = 'http://127.0.0.1:8000'
 # than left to guess it.
 PROJECT_ID_ENV_VAR = 'MAIVN_PROJECT_ID'
 DEFAULT_TIMEOUT_SECONDS = 30.0
-DEFAULT_TOOL_EXECUTION_TIMEOUT = 900.0
-DEFAULT_DEPENDENCY_WAIT_TIMEOUT = 300.0
-DEFAULT_TOTAL_EXECUTION_TIMEOUT = 7200.0
+# The contract caps a tool's timeout_ms at 600,000, so the default is the longest
+# budget a tool spec can carry.
+DEFAULT_TOOL_EXECUTION_TIMEOUT = 600.0
 
 
 class _VaultEnvSettings(BaseSettings):
@@ -111,29 +129,40 @@ class ClientConfig(BaseModel):
         min_length=1,
         description='Default thread id for invokes that omit a per-call thread id.',
     )
-    tool_execution_timeout: float | None = Field(
+    tool_execution_timeout: float = Field(
         default=DEFAULT_TOOL_EXECUTION_TIMEOUT,
         gt=0,
         description=(
-            'V1 per-tool timeout retained for compatibility; no v2 backend knob exists yet.'
+            'Seconds each SDK tool may run before the platform ends it with a timeout; '
+            'also bounds how long a human-approval tool waits. Sent as the tool timeout, '
+            'at most 600 seconds.'
         ),
     )
-    dependency_wait_timeout: float | None = Field(
-        default=DEFAULT_DEPENDENCY_WAIT_TIMEOUT,
-        gt=0,
+    concurrent_jobs_wait_seconds: float = Field(
+        default=DEFAULT_CONCURRENT_JOBS_WAIT_SECONDS,
+        ge=0,
+        le=MAX_CONCURRENT_JOBS_WAIT_SECONDS,
         description=(
-            'V1 dependency wait timeout retained for compatibility; no v2 backend knob exists yet.'
-        ),
-    )
-    total_execution_timeout: float | None = Field(
-        default=DEFAULT_TOTAL_EXECUTION_TIMEOUT,
-        gt=0,
-        description=(
-            'V1 total execution timeout retained for compatibility; no v2 backend knob exists yet.'
+            'Total seconds a run start, or an answer that resumes a paused run, may '
+            'wait when the platform refuses it because too many runs are in progress; '
+            'the SDK waits as asked and resends the same request, then raises '
+            'ConcurrentJobsLimitError. 0 raises at once; at most 600.'
         ),
     )
 
+    @model_validator(mode='before')
     @classmethod
+    def _refuse_removed_settings(cls, data: object) -> object:
+        return refuse_removed_fields('ClientConfig', REMOVED_CLIENT_SETTINGS, data)
+
+    @field_validator('api_key', mode='before')
+    @classmethod
+    def _trim_api_key(cls, value: object) -> object:
+        """Apply the pasted-key rule to a config built directly, not only from sources."""
+        return _clean_api_key(value) if isinstance(value, str) else value
+
+    @classmethod
+    @refuse_removed_keywords('ClientConfig.from_sources()', REMOVED_CLIENT_SETTINGS)
     def from_sources(  # noqa: PLR0913 - v1-compatible config accepts these public options.
         cls,
         *,
@@ -145,9 +174,8 @@ class ClientConfig(BaseModel):
         timeout_seconds: float | None = None,
         thread_id: str | None = None,
         tool_execution_timeout: float | None = None,
-        dependency_wait_timeout: float | None = None,
-        total_execution_timeout: float | None = None,
         default_user_id: str | None = None,
+        concurrent_jobs_wait_seconds: float | None = None,
     ) -> ClientConfig:
         """Resolve explicit values, process environment, selected dotenv, then key file.
 
@@ -172,6 +200,7 @@ class ClientConfig(BaseModel):
                 '(MAIVN_API_KEY_FILE) supplies a credential'
             )
             raise MissingCredentialError(message)
+        resolved_api_key = _clean_api_key(resolved_api_key)
         resolved_base_url = base_url or (str(env.base_url) if env.base_url is not None else None)
         resolved_base_url = resolved_base_url or DEFAULT_BASE_URL
         payload: dict[str, object] = {
@@ -187,8 +216,7 @@ class ClientConfig(BaseModel):
                     ('timeout_seconds', timeout_seconds),
                     ('thread_id', thread_id),
                     ('tool_execution_timeout', tool_execution_timeout),
-                    ('dependency_wait_timeout', dependency_wait_timeout),
-                    ('total_execution_timeout', total_execution_timeout),
+                    ('concurrent_jobs_wait_seconds', concurrent_jobs_wait_seconds),
                 )
                 if value is not None
             }
@@ -221,6 +249,23 @@ def _read_api_key_file(path: str | Path) -> str:
         message = 'API key file must contain one non-empty line'
         raise ConfigurationError(message)
     return value
+
+
+def _clean_api_key(value: str) -> str:
+    """Trim a pasted key and refuse one that cannot be a single token.
+
+    A key copied from a terminal or a web page often carries its line ending.
+    Left in place it reaches the request header and fails there, far from the
+    cause. The message never repeats the key.
+    """
+    key = value.strip()
+    if any(character.isspace() or not character.isprintable() for character in key):
+        message = (
+            'API key contains a space, line break or control character. '
+            'Supply the key alone, with nothing before, after or inside it'
+        )
+        raise ConfigurationError(message)
+    return key
 
 
 def _first_nonblank(first: str | None, second: str | None) -> str | None:

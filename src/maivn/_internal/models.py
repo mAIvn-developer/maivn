@@ -18,9 +18,11 @@ from pydantic import (
     StrictInt,
     StrictStr,
     TypeAdapter,
+    model_validator,
 )
 
 from maivn._internal.compat.options import PlanningChoice
+from maivn._internal.removed_settings import REMOVED_RUN_OPTIONS, refuse_removed_fields
 from maivn._internal.token_usage import TokenUsageByCategory, model_token_usage
 
 JsonObject: TypeAlias = dict[str, Any]
@@ -53,12 +55,17 @@ class ThreadAccepted(BaseModel):
 class RunOptions(BaseModel):
     """Per-call options for invoke, stream, and thread requests.
 
-    The timeout and execution-budget compatibility fields are SDK-local. The current
-    wire contract has no corresponding request fields; the HTTP timeout is
-    live, while the other retained fields are surfaced for v1 callers and are no-ops.
+    ``timeout`` is the SDK-local HTTP timeout. ``tool_execution_timeout`` and
+    ``max_cycles`` reach the platform as each tool's timeout and the run's
+    model-loop cap.
     """
 
     model_config = ConfigDict(extra='forbid', frozen=True)
+
+    @model_validator(mode='before')
+    @classmethod
+    def _refuse_removed_settings(cls, data: object) -> object:
+        return refuse_removed_fields('RunOptions', REMOVED_RUN_OPTIONS, data)
 
     thread_id: StrictStr | None = Field(default=None, min_length=1)
     session_id: StrictStr | None = Field(default=None, min_length=1)
@@ -76,31 +83,22 @@ class RunOptions(BaseModel):
         gt=0,
         description='SDK-local HTTP timeout in seconds; omitted from the v2 wire payload.',
     )
-    max_results: StrictInt | None = Field(
-        default=None,
-        ge=0,
-        description=(
-            'V1 semantic-search result bound retained for compatibility; the current '
-            'v2 invoke wire has no semantic-search field, so this is a documented no-op.'
-        ),
-    )
     tool_execution_timeout: float | None = Field(
         default=None,
         gt=0,
-        description='V1 per-tool timeout retained in SDK config; no v2 wire backend exists yet.',
-    )
-    dependency_wait_timeout: float | None = Field(
-        default=None,
-        gt=0,
         description=(
-            'V1 dependency wait timeout retained in SDK config; no v2 wire backend exists yet.'
+            'Seconds each SDK tool in this run may take before the platform ends it '
+            'with a timeout; sent as the tool timeout, at most 600. None uses the '
+            'client value.'
         ),
     )
-    total_execution_timeout: float | None = Field(
+    max_cycles: StrictInt | None = Field(
         default=None,
-        gt=0,
+        ge=1,
+        le=1000,
         description=(
-            'V1 total execution timeout retained in SDK config; no v2 wire backend exists yet.'
+            "Cap on this run's model-loop cycles. The platform runs the smaller of "
+            'this value and its own cap of 20. None leaves the platform cap.'
         ),
     )
     reasoning: StrictStr | None = Field(default=None, min_length=1)
@@ -137,7 +135,6 @@ class RunOptions(BaseModel):
         description='Complete invocation-local memory policy sent to the API.',
     )
     system_tools_config: JsonObject | None = Field(default=None)
-    orchestration_config: JsonObject | None = Field(default=None)
     followup_questions: JsonObject | None = Field(default=None)
     stream_response: StrictBool | None = Field(default=None)
     stream_deltas: StrictBool | None = Field(

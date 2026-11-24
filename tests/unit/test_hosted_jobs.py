@@ -38,6 +38,10 @@ class Http:
         self.calls.append(('post', path, payload))
         return _STATUS
 
+    async def post_run_start(self, path: str, payload: Any) -> dict[str, Any]:
+        """Record a run start as the POST it sends."""
+        return await self.post(path, payload)
+
     async def get(self, path: str) -> dict[str, Any]:
         """Exercise get."""
         self.calls.append(('get', path, None))

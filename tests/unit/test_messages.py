@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import pytest
 from maivn_contracts.messages import (
     DocumentContentBlock,
     ImageContentBlock,
@@ -140,3 +141,42 @@ def test_human_message_accepts_nullable_plain_dict_attachment_variable() -> None
     message = HumanMessage(content='typed attachment', attachments=attachments)
 
     assert message.to_contract().attachments is not None
+
+
+def test_chat_style_dictionaries_become_messages_of_their_role() -> None:
+    """The role/content dictionaries other chat SDKs use are accepted as written."""
+    messages = to_contract_messages(
+        [
+            {'role': 'system', 'content': 'Be brief.'},
+            {'role': 'user', 'content': 'hello'},
+            {'role': 'assistant', 'content': 'hi'},
+        ]
+    )
+
+    assert [(message.role, message.content) for message in messages] == [
+        ('system', 'Be brief.'),
+        ('user', 'hello'),
+        ('assistant', 'hi'),
+    ]
+
+
+def test_a_single_dictionary_is_one_message_not_one_per_key() -> None:
+    """A lone dictionary was walked key by key and sent as two user messages."""
+    messages = to_contract_messages({'role': 'user', 'content': 'hello'})
+
+    assert [(message.role, message.content) for message in messages] == [('user', 'hello')]
+
+
+@pytest.mark.parametrize('entry', [{'content': 'hello'}, {'role': 'human', 'content': 'hello'}])
+def test_a_dictionary_without_a_known_role_says_what_is_accepted(entry: dict[str, str]) -> None:
+    """The error names the roles instead of listing content-type validation failures."""
+    with pytest.raises(TypeError, match="'role'") as refused:
+        to_contract_messages([entry])
+
+    assert "'user'" in str(refused.value)
+
+
+def test_an_unsupported_message_value_names_the_accepted_kinds() -> None:
+    """A value that is no kind of message is refused with the kinds that are."""
+    with pytest.raises(TypeError, match='HumanMessage'):
+        to_contract_messages([42])  # pyright: ignore[reportArgumentType] - the refused input is the point.

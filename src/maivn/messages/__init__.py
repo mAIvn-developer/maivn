@@ -163,23 +163,58 @@ class ToolMessage(BaseMessage):
     _expected_role: ClassVar[MessageRole | None] = 'tool'
 
 
-SdkMessageInput: TypeAlias = str | Message | BaseMessage | RedactedMessage
+# A chat-style dictionary is read by its role, so each role keeps the checks of
+# its own message class.
+_MESSAGE_CLASS_BY_ROLE: dict[str, type[BaseMessage]] = {
+    'user': HumanMessage,
+    'assistant': AIMessage,
+    'system': SystemMessage,
+    'tool': ToolMessage,
+}
+
+SdkMessageInput: TypeAlias = str | Message | BaseMessage | RedactedMessage | Mapping[str, object]
 SdkMessagesInput: TypeAlias = SdkMessageInput | Sequence[SdkMessageInput]
 
 
 def to_contract_messages(messages: SdkMessagesInput) -> list[Message]:
     """Normalize SDK message inputs to v2 Message contracts."""
-    if isinstance(messages, str | Message | BaseMessage | RedactedMessage):
+    # A mapping is one message. Walked like a sequence it would yield its keys,
+    # and each key would be sent as a user message of its own.
+    if isinstance(messages, str | Message | BaseMessage | RedactedMessage | Mapping):
         return [_to_contract_message(messages)]
     return [_to_contract_message(message) for message in messages]
 
 
-def _to_contract_message(message: SdkMessageInput) -> Message:
+def _to_contract_message(message: object) -> Message:
+    # Typed as object: callers outside a type checker pass anything, and the
+    # last branch is what tells them which kinds are accepted.
     if isinstance(message, Message):
         return message
     if isinstance(message, BaseMessage | RedactedMessage):
         return message.to_contract()
-    return HumanMessage(content=message).to_contract()
+    if isinstance(message, Mapping):
+        return _message_from_mapping(cast('Mapping[str, object]', message)).to_contract()
+    if isinstance(message, str):
+        return HumanMessage(content=message).to_contract()
+    error = (
+        'A message must be text, a HumanMessage, SystemMessage, AIMessage, ToolMessage or '
+        "RedactedMessage, or a dictionary with 'role' and 'content'; "
+        f'got {type(message).__name__}'
+    )
+    raise TypeError(error)
+
+
+def _message_from_mapping(message: Mapping[str, object]) -> BaseMessage:
+    """Build the message class a chat-style ``{'role': ..., 'content': ...}`` names."""
+    role = message.get('role')
+    message_class = _MESSAGE_CLASS_BY_ROLE.get(role) if isinstance(role, str) else None
+    if message_class is None:
+        error = (
+            "A message dictionary needs a 'role' of 'user', 'assistant', 'system' or 'tool' "
+            f"and a 'content'; got role {role!r}"
+        )
+        raise TypeError(error)
+    return message_class.model_validate(dict(message))
 
 
 def coerce_attachment_input(value: object) -> Attachment:

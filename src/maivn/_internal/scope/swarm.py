@@ -25,6 +25,11 @@ from maivn._internal.compat.invocation import (
     run_abatch,
     run_batch,
 )
+from maivn._internal.removed_settings import (
+    REMOVED_CALL_SETTINGS,
+    REMOVED_SCOPE_SETTINGS,
+    refuse_removed_keywords,
+)
 from maivn._internal.reporting.terminal_reporter.factory import create_reporter
 from maivn._internal.scope.agent import Agent
 from maivn._internal.scope.execution_hooks import (
@@ -40,7 +45,6 @@ from maivn._internal.scope.execution_hooks import (
 from maivn._internal.scope.followup import FollowupInvocationBuilder
 from maivn._internal.scope.normalization import (
     coerce_optional_memory_config,
-    coerce_orchestration_config,
     coerce_system_tools_config,
     normalize_resource_specs,
     normalize_skill_specs,
@@ -48,12 +52,12 @@ from maivn._internal.scope.normalization import (
     register_initial_tools,
 )
 from maivn._internal.scope.options import (
+    checked_max_cycles,
     messages_with_system_prompt,
     response_with_thread_id,
 )
 from maivn._internal.scope.preparation import (
     ScopeDefaults,
-    merge_orchestration_config,
     merge_system_tools_config,
 )
 from maivn._internal.scope.resource_binding import aregister_scope_resources_once
@@ -98,7 +102,6 @@ if TYPE_CHECKING:
 
     from maivn._internal.compat.options import (
         MemoryConfig,
-        SessionOrchestrationConfig,
         SystemToolsConfig,
     )
     from maivn._internal.compat.tooling import (
@@ -144,7 +147,6 @@ class Swarm:
     before_execute: Callable[..., object] | None = None
     after_execute: Callable[..., object] | None = None
     system_tools_config: SystemToolsConfig | Mapping[str, object] | None = None
-    orchestration_config: SessionOrchestrationConfig | Mapping[str, object] | None = None
     allow_private_in_system_tools: bool = False
     hook_execution_mode: HookExecutionMode = 'tool'
     tools: list[ToolSpec] = field(default_factory=list)
@@ -153,6 +155,9 @@ class Swarm:
     tags: list[str] = field(default_factory=list)
     skill_sets: list[SkillSet] = field(default_factory=list)
     attached_skill_ids: list[str] = field(default_factory=list)
+    # Caps each run's model-loop cycles; the platform never exceeds its own cap.
+    # Keyword-only so it does not shift the positional fields above.
+    max_cycles: int | None = field(default=None, kw_only=True)
     _auto_skills: AutoSkills | None = None
     _compiled_tools_cache: list[ToolMetadata] | None = None
     _compiled_hook_configuration: tuple[tuple[int, str, int, int], ...] | None = field(
@@ -160,11 +165,14 @@ class Swarm:
     )
     _tools_dirty: bool = True
     _registered_resource_ids: list[str] | None = None
+    # True when this swarm built its own client, which close() may then release;
+    # a client passed in or borrowed from a member is never the swarm's.
+    _owns_client: bool = field(default=False, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         """Use the injected client or the first available member agent client."""
         self.system_tools_config = coerce_system_tools_config(self.system_tools_config)
-        self.orchestration_config = coerce_orchestration_config(self.orchestration_config)
+        self.max_cycles = checked_max_cycles(self.max_cycles, 'Swarm max_cycles')
         self.tools = register_initial_tools(self.tools)
         self.skills = normalize_skill_specs(self.skills)
         self.resources = normalize_resource_specs(self.resources)
@@ -178,6 +186,7 @@ class Swarm:
                     env_file=self.env_file,
                     api_key_file=self.api_key_file,
                 )
+                self._owns_client = True
                 return
             if not self.agents:
                 return
@@ -241,6 +250,7 @@ class Swarm:
             native_batch=native_batch,
         )
 
+    @refuse_removed_keywords('Swarm.invoke()', REMOVED_CALL_SETTINGS)
     def invoke(
         self,
         messages: SdkMessagesInput,
@@ -250,18 +260,16 @@ class Swarm:
         verbose: bool = False,
         reasoning: ReasoningEffort | None = None,
         routing_preference: RoutingPreference | None = None,
-        metadata: Mapping[str, object] | None = None,
         memory_config: MemoryConfig | Mapping[str, object] | None = None,
         allow_private_in_system_tools: bool | None = None,
         model: RuntimeModelChoice | None = None,
         system_tools_config: SystemToolsConfig | Mapping[str, object] | None = None,
-        orchestration_config: SessionOrchestrationConfig | Mapping[str, object] | None = None,
+        max_cycles: int | None = None,
         stream_response: bool = False,
         options: RunOptions | None = None,
         origin: str | None = None,
     ) -> InvokeResponse:
         """Invoke the swarm through the API."""
-        _ = (metadata, allow_private_in_system_tools)
         _validate_swarm_force_final_tool(self, force_final_tool=force_final_tool)
         self._ensure_resources_registered()
         resolved_options = self._execution_defaults().options(
@@ -272,7 +280,8 @@ class Swarm:
             model=model,
             memory_config=memory_config,
             system_tools_config=system_tools_config,
-            orchestration_config=orchestration_config,
+            allow_private_in_system_tools=allow_private_in_system_tools,
+            max_cycles=max_cycles,
             stream_response=stream_response,
             origin=origin,
         )
@@ -334,6 +343,7 @@ class Swarm:
             ),
         )
 
+    @refuse_removed_keywords('Swarm.ainvoke()', REMOVED_CALL_SETTINGS)
     async def ainvoke(
         self,
         messages: SdkMessagesInput,
@@ -343,18 +353,16 @@ class Swarm:
         verbose: bool = False,
         reasoning: ReasoningEffort | None = None,
         routing_preference: RoutingPreference | None = None,
-        metadata: Mapping[str, object] | None = None,
         memory_config: MemoryConfig | Mapping[str, object] | None = None,
         allow_private_in_system_tools: bool | None = None,
         model: RuntimeModelChoice | None = None,
         system_tools_config: SystemToolsConfig | Mapping[str, object] | None = None,
-        orchestration_config: SessionOrchestrationConfig | Mapping[str, object] | None = None,
+        max_cycles: int | None = None,
         stream_response: bool = False,
         options: RunOptions | None = None,
         origin: str | None = None,
     ) -> InvokeResponse:
         """Invoke the swarm asynchronously through the API."""
-        _ = (metadata, allow_private_in_system_tools)
         _validate_swarm_force_final_tool(self, force_final_tool=force_final_tool)
         await self._aensure_resources_registered()
         resolved_options = self._execution_defaults().options(
@@ -365,7 +373,8 @@ class Swarm:
             model=model,
             memory_config=memory_config,
             system_tools_config=system_tools_config,
-            orchestration_config=orchestration_config,
+            allow_private_in_system_tools=allow_private_in_system_tools,
+            max_cycles=max_cycles,
             stream_response=stream_response,
             origin=origin,
         )
@@ -408,6 +417,7 @@ class Swarm:
             messages=resolved_messages,
         )
 
+    @refuse_removed_keywords('Swarm.stream()', REMOVED_CALL_SETTINGS)
     def stream(
         self,
         messages: SdkMessagesInput,
@@ -417,18 +427,16 @@ class Swarm:
         verbose: bool = False,
         reasoning: ReasoningEffort | None = None,
         routing_preference: RoutingPreference | None = None,
-        metadata: Mapping[str, object] | None = None,
         memory_config: MemoryConfig | Mapping[str, object] | None = None,
         allow_private_in_system_tools: bool | None = None,
         model: RuntimeModelChoice | None = None,
         system_tools_config: SystemToolsConfig | Mapping[str, object] | None = None,
-        orchestration_config: SessionOrchestrationConfig | Mapping[str, object] | None = None,
+        max_cycles: int | None = None,
         stream_response: bool = False,
         options: RunOptions | None = None,
         origin: str | None = None,
     ) -> Generator[StreamEvent, None, None]:
         """Stream swarm events through the API."""
-        _ = (metadata, allow_private_in_system_tools)
         _validate_swarm_force_final_tool(self, force_final_tool=force_final_tool)
         self._ensure_resources_registered()
         resolved_messages = messages_with_system_prompt(messages, self.system_prompt)
@@ -444,7 +452,8 @@ class Swarm:
                         model=model,
                         memory_config=memory_config,
                         system_tools_config=system_tools_config,
-                        orchestration_config=orchestration_config,
+                        allow_private_in_system_tools=allow_private_in_system_tools,
+                        max_cycles=max_cycles,
                         stream_response=stream_response,
                         origin=origin,
                     ),
@@ -460,6 +469,7 @@ class Swarm:
         )
         return reported_stream(events, create_reporter()) if verbose else events
 
+    @refuse_removed_keywords('Swarm.astream()', REMOVED_CALL_SETTINGS)
     async def astream(
         self,
         messages: SdkMessagesInput,
@@ -469,18 +479,16 @@ class Swarm:
         verbose: bool = False,
         reasoning: ReasoningEffort | None = None,
         routing_preference: RoutingPreference | None = None,
-        metadata: Mapping[str, object] | None = None,
         memory_config: MemoryConfig | Mapping[str, object] | None = None,
         allow_private_in_system_tools: bool | None = None,
         model: RuntimeModelChoice | None = None,
         system_tools_config: SystemToolsConfig | Mapping[str, object] | None = None,
-        orchestration_config: SessionOrchestrationConfig | Mapping[str, object] | None = None,
+        max_cycles: int | None = None,
         stream_response: bool = False,
         options: RunOptions | None = None,
         origin: str | None = None,
     ) -> AsyncGenerator[StreamEvent, None]:
         """Stream swarm events asynchronously through the API."""
-        _ = (metadata, allow_private_in_system_tools)
         _validate_swarm_force_final_tool(self, force_final_tool=force_final_tool)
         await self._aensure_resources_registered()
         reporter = create_reporter() if verbose else None
@@ -497,7 +505,8 @@ class Swarm:
                         model=model,
                         memory_config=memory_config,
                         system_tools_config=system_tools_config,
-                        orchestration_config=orchestration_config,
+                        allow_private_in_system_tools=allow_private_in_system_tools,
+                        max_cycles=max_cycles,
                         stream_response=stream_response,
                         origin=origin,
                     ),
@@ -651,6 +660,7 @@ class Swarm:
             swarm_members=list(self.agents),
         )
 
+    @refuse_removed_keywords('Swarm.time_travel_thread_stream()', REMOVED_CALL_SETTINGS)
     def time_travel_thread_stream(
         self,
         thread_id: str,
@@ -665,7 +675,7 @@ class Swarm:
         memory_config: MemoryConfig | Mapping[str, object] | None = None,
         model: RuntimeModelChoice | None = None,
         system_tools_config: SystemToolsConfig | Mapping[str, object] | None = None,
-        orchestration_config: SessionOrchestrationConfig | Mapping[str, object] | None = None,
+        max_cycles: int | None = None,
         options: RunOptions | None = None,
         origin: str | None = None,
     ) -> Generator[StreamEvent, None, None]:
@@ -685,7 +695,7 @@ class Swarm:
                 model=model,
                 memory_config=memory_config,
                 system_tools_config=system_tools_config,
-                orchestration_config=orchestration_config,
+                max_cycles=max_cycles,
                 stream_response=True,
                 origin=origin,
             ),
@@ -695,6 +705,7 @@ class Swarm:
         )
         return reported_stream(events, create_reporter()) if verbose else events
 
+    @refuse_removed_keywords('Swarm.atime_travel_thread_stream()', REMOVED_CALL_SETTINGS)
     async def atime_travel_thread_stream(
         self,
         thread_id: str,
@@ -709,7 +720,7 @@ class Swarm:
         memory_config: MemoryConfig | Mapping[str, object] | None = None,
         model: RuntimeModelChoice | None = None,
         system_tools_config: SystemToolsConfig | Mapping[str, object] | None = None,
-        orchestration_config: SessionOrchestrationConfig | Mapping[str, object] | None = None,
+        max_cycles: int | None = None,
         options: RunOptions | None = None,
         origin: str | None = None,
     ) -> AsyncGenerator[StreamEvent, None]:
@@ -730,7 +741,7 @@ class Swarm:
                 model=model,
                 memory_config=memory_config,
                 system_tools_config=system_tools_config,
-                orchestration_config=orchestration_config,
+                max_cycles=max_cycles,
                 stream_response=True,
                 origin=origin,
             ),
@@ -844,20 +855,23 @@ class Swarm:
         self._compiled_tools_cache = None
         self._tools_dirty = True
 
-    def resolve_system_tools_config(self, override: object = None) -> SystemToolsConfig:
-        """Merge the swarm's system-tool defaults with an optional override."""
+    def resolve_system_tools_config(
+        self,
+        override: object = None,
+        *,
+        allow_private: bool | None = None,
+    ) -> SystemToolsConfig:
+        """Merge the swarm's system-tool defaults with optional per-call values.
+
+        ``allow_private``, when set, wins over the swarm's
+        ``allow_private_in_system_tools`` and any ``allow_private_data``.
+        """
         return merge_system_tools_config(
             self.system_tools_config,
             override,
             allow_private=self.allow_private_in_system_tools,
+            allow_private_override=allow_private,
         )
-
-    def resolve_orchestration_config(
-        self,
-        override: object = None,
-    ) -> SessionOrchestrationConfig:
-        """Merge the swarm's orchestration defaults with an optional override."""
-        return merge_orchestration_config(self.orchestration_config, override)
 
     def add_skill(
         self,
@@ -915,8 +929,8 @@ class Swarm:
             attached_skill_ids=self.attached_skill_ids,
             auto_skills=self._auto_skills,
             resolve_system_tools=self.resolve_system_tools_config,
-            resolve_orchestration=self.resolve_orchestration_config,
             resolve_memory=coerce_optional_memory_config,
+            max_cycles=self.max_cycles,
         )
 
     @property
@@ -925,6 +939,7 @@ class Swarm:
         if client is None:
             client = Client()
             self.client = client
+            self._owns_client = True
         return client
 
     def _ensure_resources_registered(self) -> None:
@@ -950,6 +965,14 @@ class Swarm:
             scope_name=self._scope_id,
             scope_binding_type='swarm',
         )
+
+
+# A dataclass's __init__ is generated, so the removed-setting check wraps it here.
+setattr(  # noqa: B010 - replace the generated __init__ with its checked wrapper.
+    Swarm,
+    '__init__',
+    refuse_removed_keywords('Swarm()', REMOVED_SCOPE_SETTINGS)(Swarm.__init__),
+)
 
 
 class SwarmMemberDecoratorBuilder:

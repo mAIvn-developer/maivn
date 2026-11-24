@@ -38,7 +38,8 @@ from maivn._internal.decisions.dependencies import (
     execute_decision_call,
     validate_decision_dependencies,
 )
-from maivn._internal.hooks import hook_bindings, safe_hook_error
+from maivn._internal.errors import ToolBlockedError
+from maivn._internal.hooks import HookBinding, hook_bindings, safe_hook_error
 from maivn._internal.inspection import (
     LocalInspectionInvoke,
     dispatch_owner_inspection,
@@ -88,7 +89,7 @@ class HookFiring:
     stage: str
     """``"before"`` or ``"after"``."""
     status: str
-    """``"completed"`` or ``"failed"``."""
+    """``"completed"``, ``"failed"`` or ``"blocked"`` (a before hook refused the call)."""
     source: str
     """``"tool"`` / ``"scope"`` / ``"swarm"`` - which level registered the hook."""
     target_type: str
@@ -96,6 +97,18 @@ class HookFiring:
     target_name: str | None
     error: str | None
     elapsed_ms: int
+
+
+TOOL_BLOCKED_BY_HOOK = 'tool_blocked_by_hook'
+_BLOCKED_PRIVATE_MESSAGE = 'Tool call blocked by a before_execute hook.'
+
+
+class _HookBlockedCall(Exception):  # noqa: N818 - internal control signal, not an error type.
+    """A ``before_execute`` hook raised ``ToolBlockedError`` for this call."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
 
 
 class DependencyRevisionError(RuntimeError):
@@ -217,6 +230,23 @@ class LocalToolRuntime:
                 )
             )
         )
+
+    def _hook_may_see_private_values(self, tool: ToolMetadata, tool_call: ToolCall) -> bool:
+        """Return whether a before hook's arguments could hold a private value.
+
+        The platform passes a blocking hook's reason to the model and keeps it with
+        the run, so it must be replaced whenever the hook could have seen one:
+        invocation private data (caller, thread or known-PII values, which also
+        cover agent and swarm-member arguments resolved from placeholders), a
+        declared private-data dependency, a private-workspace owner (its source
+        tokens resolve to real values before the hook), or any earlier
+        private-workspace call (its raw result can reach this call through a
+        tool dependency).
+        """
+        if self.private_data_keys_for_call(tool_call) or self._private_workspace_calls:
+            return True
+        owner = getattr(tool.target, '__self__', None)
+        return callable(getattr(owner, 'sdk_private_workspace', None))
 
     def metadata_for_call(self, tool_call: ToolCall) -> ToolMetadata | None:
         """Return the registered local metadata for an SDK call without executing it."""
@@ -470,6 +500,17 @@ class LocalToolRuntime:
                     'update the existing range using its exact range_id and start_cell '
                     'with a replacement composition, or choose unused cells.'
                 )
+            blocked = isinstance(exc, _HookBlockedCall)
+            if blocked:
+                # The hook saw resolved arguments, so with private data bound to
+                # this call its reason may echo a private value. Fixed text then,
+                # mirroring the private-workspace rule above.
+                error_code = TOOL_BLOCKED_BY_HOOK
+                message = (
+                    _BLOCKED_PRIVATE_MESSAGE
+                    if self._hook_may_see_private_values(tool, tool_call)
+                    else f'Tool call blocked by a before_execute hook: {exc}'
+                )
             if isinstance(exc, ValidationError):
                 # Locations and rule types only: str(ValidationError) echoes the
                 # offending input values (`input_value=...`), and this outcome
@@ -489,7 +530,7 @@ class LocalToolRuntime:
                         for item in exc.errors(include_input=False, include_url=False)
                     ],
                 )
-            if target_execution_started:
+            if target_execution_started and not blocked:
                 _fire_execution_hook(
                     tool.after_execute,
                     tool=tool,
@@ -1043,12 +1084,17 @@ def _fire_execution_hook(  # noqa: PLR0913 - one keyword per payload field.
 ) -> None:
     """Fire a developer execution hook without letting it break the tool call.
 
-    Hooks observe; they do not gate. A hook that raises is a developer bug in
-    observability code, and failing the underlying tool for it would turn a
-    logging mistake into a run failure, so the exception is logged and dropped.
-    A raising hook still ends its own chain - the callbacks composed inside it
-    were registered to run around a hook that completed, and that is the
-    behaviour this chain has always had.
+    Hooks observe; they gate only on purpose. A ``before`` callback that raises
+    :class:`ToolBlockedError` refuses this one call: its firing reports
+    ``blocked``, the rest of the chain is skipped and :class:`_HookBlockedCall`
+    is raised so the caller returns a refusal without running the tool. Any
+    other exception - and ``ToolBlockedError`` from an ``after`` callback,
+    when the tool has already run - is a developer bug in observability code,
+    and failing the underlying tool for it would turn a logging mistake into a
+    run failure, so the exception is logged and dropped. A raising hook still
+    ends its own chain - the callbacks composed inside it were registered to
+    run around a hook that completed, and that is the behaviour this chain has
+    always had.
 
     Each callback in the chain reports its own firing through ``on_hook`` so a
     trace can name it. Without that, a run that fired six callbacks looks
@@ -1067,18 +1113,18 @@ def _fire_execution_hook(  # noqa: PLR0913 - one keyword per payload field.
     }
     for binding in hook_bindings(hook, target_name=tool.name):
         started = time.perf_counter()
-        hook_error: str | None = None
-        try:
-            binding.hook(payload)
-        except Exception as exc:
-            hook_error = safe_hook_error(exc)
-            logger.exception('tool execution hook failed (stage=%s tool=%s)', stage, tool.name)
+        blocked, hook_error = _run_hook_callback(binding, payload, stage=stage, tool_name=tool.name)
+        status = 'completed'
+        if blocked is not None:
+            status = 'blocked'
+        elif hook_error is not None:
+            status = 'failed'
         if on_hook is not None:
             on_hook(
                 HookFiring(
                     name=binding.name,
                     stage=stage,
-                    status='failed' if hook_error is not None else 'completed',
+                    status=status,
                     source=binding.source,
                     target_type=binding.target_type,
                     target_name=binding.target_name or tool.name,
@@ -1086,8 +1132,32 @@ def _fire_execution_hook(  # noqa: PLR0913 - one keyword per payload field.
                     elapsed_ms=max(0, round((time.perf_counter() - started) * 1000)),
                 )
             )
+        if blocked is not None:
+            raise _HookBlockedCall(blocked.reason)
         if hook_error is not None:
             return
+
+
+def _run_hook_callback(
+    binding: HookBinding,
+    payload: dict[str, object | None],
+    *,
+    stage: str,
+    tool_name: str,
+) -> tuple[ToolBlockedError | None, str | None]:
+    """Run one callback; return a before-stage block or a value-free failure label."""
+    try:
+        binding.hook(payload)
+    except ToolBlockedError as exc:
+        if stage == 'before':
+            logger.info('tool call blocked by hook (hook=%s tool=%s)', binding.name, tool_name)
+            return exc, None
+        logger.exception('tool execution hook failed (stage=%s tool=%s)', stage, tool_name)
+        return None, safe_hook_error(exc)
+    except Exception as exc:
+        logger.exception('tool execution hook failed (stage=%s tool=%s)', stage, tool_name)
+        return None, safe_hook_error(exc)
+    return None, None
 
 
 def _metadata_list(target: object, attr_name: str) -> list[object]:

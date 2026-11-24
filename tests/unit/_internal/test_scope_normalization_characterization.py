@@ -12,7 +12,6 @@ from maivn import (
     MCPServer,
     MemoryConfig,
     PrivateData,
-    SessionOrchestrationConfig,
     Skill,
     SkillStep,
     Swarm,
@@ -109,11 +108,6 @@ def test_skill_mappings_promote_legacy_ids_to_memory_id() -> None:
             'system_tools_config must be a SystemToolsConfig, dictionary, or None',
         ),
         (
-            'orchestration_config',
-            7,
-            'orchestration_config must be a SessionOrchestrationConfig, dictionary, or None',
-        ),
-        (
             'private_data',
             'secret',
             'private_data must be a dictionary, list of PrivateData, or None',
@@ -144,7 +138,6 @@ def test_agent_constructor_normalizes_lists_and_configs() -> None:
     """None becomes empty, tags become strings, and config instances are kept as-is."""
     memory = MemoryConfig(enabled=False)
     tools_config = SystemToolsConfig(allowed_tools=['web_search'])
-    orchestration = SessionOrchestrationConfig()
 
     agent = _agent(
         skills=None,
@@ -152,7 +145,6 @@ def test_agent_constructor_normalizes_lists_and_configs() -> None:
         tags=[1, 'two'],
         memory_config=memory,
         system_tools_config=tools_config,
-        orchestration_config=orchestration,
         private_data=None,
     )
 
@@ -161,7 +153,6 @@ def test_agent_constructor_normalizes_lists_and_configs() -> None:
     assert agent.tags == ['1', 'two']
     assert agent.memory_config is memory
     assert agent.system_tools_config is tools_config
-    assert agent.orchestration_config is orchestration
     assert agent.private_data == {}
 
 
@@ -170,13 +161,11 @@ def test_agent_constructor_validates_config_mappings() -> None:
     agent = _agent(
         memory_config={'enabled': False},
         system_tools_config={'allowed_tools': []},
-        orchestration_config={'allow_reevaluate_loop': True},
         tags=None,
     )
 
     assert agent.memory_config == MemoryConfig(enabled=False)
     assert agent.system_tools_config == SystemToolsConfig(allowed_tools=[])
-    assert agent.orchestration_config == SessionOrchestrationConfig(allow_reevaluate_loop=True)
     assert agent.tags == []
 
 
@@ -257,7 +246,7 @@ def test_swarm_constructor_normalizes_like_an_agent() -> None:
         resources=[{'name': 'r'}],
         tags=cast('Any', ('a', 2)),
         system_tools_config={'allowed_tools': []},
-        orchestration_config=None,
+        max_cycles=None,
     )
 
     assert [tool.name for tool in swarm.compile_tools()] == ['_lookup']
@@ -265,4 +254,4 @@ def test_swarm_constructor_normalizes_like_an_agent() -> None:
     assert swarm.resources == [{'name': 'r'}]
     assert swarm.tags == ['a', '2']
     assert swarm.system_tools_config == SystemToolsConfig(allowed_tools=[])
-    assert swarm.orchestration_config == SessionOrchestrationConfig()
+    assert swarm.max_cycles is None

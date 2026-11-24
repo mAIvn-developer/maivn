@@ -8,6 +8,8 @@ from typing import ClassVar, Literal, TypeAlias, cast, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from maivn._internal.removed_settings import refuse_removed_fields
+
 JsonObject: TypeAlias = dict[str, object]
 ModelTier: TypeAlias = Literal['auto', 'fast', 'balanced', 'max', 'ultra']
 PlanningTier: TypeAlias = Literal['auto', 'standard', 'advanced', 'deep']
@@ -15,20 +17,6 @@ ModelConfigPart: TypeAlias = Literal['response', 'thinking', 'compose_argument',
 MemoryLevel: TypeAlias = Literal['none', 'glimpse', 'focus', 'clarity']
 MemoryPersistenceMode: TypeAlias = Literal['persist_none', 'vector_only', 'vector_plus_graph']
 MemorySharingScope: TypeAlias = Literal['agent', 'swarm', 'project', 'org']
-OrchestrationMode: TypeAlias = Literal[
-    'single_shot_dag',
-    'supervisor_loop',
-    'strict_user_dag',
-    'hybrid',
-]
-FinalOutputMode: TypeAlias = Literal['terminal', 'supervised', 'aggregator_only']
-StopStrategy: TypeAlias = Literal[
-    'orchestrator_decides',
-    'final_tool_completed',
-    'objective_satisfied',
-    'max_cycles',
-    'blocker_detected',
-]
 _MODEL_TIERS = frozenset(get_args(ModelTier))
 _PLANNING_TIERS = frozenset(get_args(PlanningTier))
 
@@ -196,13 +184,19 @@ class ModelConfig(BaseModel):
         return ids
 
 
+_NO_REPLACEMENT = 'the platform never read it; it has no replacement'
+_SHARING_SCOPE = (
+    "extracted memory is shared at the run's own scope (its agent, swarm or project); "
+    'it has no replacement'
+)
+
+
 class MemoryRetrievalConfig(BaseModel):
     """Public retrieval controls for memory bootstrap and recall."""
 
     model_config: ClassVar[ConfigDict] = ConfigDict(extra='forbid')
 
     top_k: int | None = Field(default=None, ge=1)
-    candidate_limit: int | None = Field(default=None, ge=1)
     skills_enabled: bool | None = None
     insights_enabled: bool | None = None
     resources_enabled: bool | None = None
@@ -211,7 +205,25 @@ class MemoryRetrievalConfig(BaseModel):
     skill_injection_max_count: int | None = Field(default=None, ge=1)
     insight_injection_max_count: int | None = Field(default=None, ge=1)
     resource_injection_max_count: int | None = Field(default=None, ge=1)
-    insight_relevance_floor: float | None = Field(default=None, ge=0.0, le=1.0)
+    insight_relevance_floor: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description=(
+            'Minimum similarity (0 to 1) a recalled skill, insight or unbound resource must '
+            "reach to be used. Unset keeps the platform's default floor. Explicitly bound "
+            'resources are always available.'
+        ),
+    )
+
+    @model_validator(mode='before')
+    @classmethod
+    def _refuse_removed_settings(cls, data: object) -> object:
+        return refuse_removed_fields(
+            'MemoryRetrievalConfig',
+            {'candidate_limit': f'{_NO_REPLACEMENT}; use top_k or the per-kind counts'},
+            data,
+        )
 
 
 class MemorySkillExtractionConfig(BaseModel):
@@ -220,9 +232,16 @@ class MemorySkillExtractionConfig(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra='forbid')
 
     enabled: bool | None = None
-    sharing_scope: MemorySharingScope | None = None
-    confidence_threshold: float | None = Field(default=None, ge=0.0, le=1.0)
     max_count: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode='before')
+    @classmethod
+    def _refuse_removed_settings(cls, data: object) -> object:
+        return refuse_removed_fields(
+            'MemorySkillExtractionConfig',
+            {'confidence_threshold': _NO_REPLACEMENT, 'sharing_scope': _SHARING_SCOPE},
+            data,
+        )
 
 
 class MemoryInsightExtractionConfig(BaseModel):
@@ -231,9 +250,22 @@ class MemoryInsightExtractionConfig(BaseModel):
     model_config: ClassVar[ConfigDict] = ConfigDict(extra='forbid')
 
     enabled: bool | None = None
-    sharing_scope: Literal['agent', 'swarm'] | None = None
     max_count: int | None = Field(default=None, ge=1)
-    min_relevance_score: float | None = Field(default=None, ge=0.0, le=1.0)
+
+    @model_validator(mode='before')
+    @classmethod
+    def _refuse_removed_settings(cls, data: object) -> object:
+        return refuse_removed_fields(
+            'MemoryInsightExtractionConfig',
+            {
+                'min_relevance_score': (
+                    'it was never applied; to filter what recall returns, set '
+                    'retrieval.insight_relevance_floor'
+                ),
+                'sharing_scope': _SHARING_SCOPE,
+            },
+            data,
+        )
 
 
 class MemoryGraphExtractionConfig(BaseModel):
@@ -252,12 +284,24 @@ class MemoryConfig(BaseModel):
 
     enabled: bool | None = None
     level: MemoryLevel | None = None
-    summarization_enabled: bool | None = None
     persistence_mode: MemoryPersistenceMode | None = None
     retrieval: MemoryRetrievalConfig | None = None
     skill_extraction: MemorySkillExtractionConfig | None = None
     insight_extraction: MemoryInsightExtractionConfig | None = None
     graph_extraction: MemoryGraphExtractionConfig | None = None
+
+    @model_validator(mode='before')
+    @classmethod
+    def _refuse_removed_settings(cls, data: object) -> object:
+        return refuse_removed_fields(
+            'MemoryConfig',
+            {
+                'summarization_enabled': (
+                    'the platform does not summarize memory on request; it has no replacement'
+                ),
+            },
+            data,
+        )
 
     def is_configured(self) -> bool:
         """Return True when at least one option is set."""
@@ -280,196 +324,6 @@ class MemoryConfig(BaseModel):
                 continue
             merged = config if merged is None else merged.merged_with(config)
         return merged
-
-
-class _MetadataPayloadConfig(BaseModel):
-    model_config: ClassVar[ConfigDict] = ConfigDict(extra='ignore')
-
-    def to_metadata_payload(self) -> JsonObject:
-        return cast('JsonObject', self.model_dump(mode='json', exclude_none=True))
-
-
-class MemorySkillConfig(_MetadataPayloadConfig):
-    """Typed user-defined memory skill payload."""
-
-    skill_id: str | None = None
-    id: str | None = None
-    name: str | None = None
-    title: str | None = None
-    description: str | None = None
-    content: str | None = None
-    steps: list[JsonObject] = Field(default_factory=list)
-    preconditions: JsonObject = Field(default_factory=dict)
-    postconditions: JsonObject = Field(default_factory=dict)
-    sharing_scope: MemorySharingScope | None = None
-    origin: str | None = None
-    confidence: float | None = Field(default=None, ge=0.0, le=1.0)
-    metadata: JsonObject = Field(default_factory=dict)
-    agent_id: str | None = None
-    swarm_id: str | None = None
-
-
-class MemoryResourceConfig(_MetadataPayloadConfig):
-    """Typed bound memory resource payload."""
-
-    resource_id: str | None = None
-    id: str | None = None
-    title: str | None = None
-    name: str | None = None
-    description: str | None = None
-    content: str | None = None
-    source_url: str | None = None
-    url: str | None = None
-    content_base64: str | None = None
-    mime_type: str | None = None
-    tags: list[str] = Field(default_factory=list)
-    binding_type: str | None = None
-    sharing_scope: MemorySharingScope | None = None
-    source_type: str | None = None
-    agent_id: str | None = None
-    swarm_id: str | None = None
-
-
-class MemoryAssetsConfig(BaseModel):
-    """Typed memory assets transported with a session request."""
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(extra='forbid')
-
-    defined_skills: list[MemorySkillConfig] = Field(default_factory=list)
-    bound_resources: list[MemoryResourceConfig] = Field(default_factory=list)
-    recall_turn_active: bool | None = None
-
-    def is_configured(self) -> bool:
-        """Return True when any memory asset option is set."""
-        return bool(
-            self.defined_skills or self.bound_resources or self.recall_turn_active is not None
-        )
-
-    def to_metadata_patch(self) -> JsonObject:
-        """Return the v2 metadata patch represented by this config."""
-        metadata: JsonObject = {}
-        if self.defined_skills:
-            metadata['memory_defined_skills'] = [
-                skill.to_metadata_payload() for skill in self.defined_skills
-            ]
-        if self.bound_resources:
-            metadata['memory_bound_resources'] = [
-                resource.to_metadata_payload() for resource in self.bound_resources
-            ]
-        if self.recall_turn_active is not None:
-            metadata['memory_recall_turn_active'] = self.recall_turn_active
-        return metadata
-
-
-class SessionExecutionConfig(BaseModel):
-    """Typed execution metadata for a session request."""
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(extra='forbid')
-
-    agent_id: str | None = None
-    timeout: int | float | None = Field(default=None, ge=0)
-    sdk_delivery_mode: str | None = None
-    client_timezone: str | None = None
-    sdk_deployment_timezone: str | None = None
-
-    def to_metadata_patch(self) -> JsonObject:
-        """Return the v2 metadata patch represented by this config."""
-        return cast('JsonObject', self.model_dump(mode='json', exclude_none=True))
-
-
-class SessionOrchestrationConfig(BaseModel):
-    """Typed orchestration loop controls for a session request."""
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(extra='forbid')
-
-    mode: OrchestrationMode | None = None
-    final_output_mode: FinalOutputMode | None = None
-    allow_followup_actions: bool | None = None
-    stop_strategy: StopStrategy | None = None
-    allow_reevaluate_loop: bool | None = None
-    max_cycles: int | None = Field(default=None, gt=0)
-
-    def to_metadata_patch(self) -> JsonObject:
-        """Return the v2 metadata patch represented by this config."""
-        metadata: JsonObject = {}
-        if self.mode is not None:
-            metadata['orchestration_mode'] = self.mode
-        if self.final_output_mode is not None:
-            metadata['final_output_mode'] = self.final_output_mode
-        if self.allow_followup_actions is not None:
-            metadata['allow_followup_actions'] = self.allow_followup_actions
-        if self.stop_strategy is not None:
-            metadata['stop_strategy'] = self.stop_strategy
-        if self.allow_reevaluate_loop is not None:
-            metadata['allow_reevaluate_loop'] = self.allow_reevaluate_loop
-        if self.max_cycles is not None:
-            metadata['max_orchestration_cycles'] = self.max_cycles
-        return metadata
-
-
-class StructuredOutputConfig(BaseModel):
-    """Typed structured-output transport intent."""
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(extra='forbid')
-
-    enabled: bool | None = None
-    model: str | None = None
-
-    def is_configured(self) -> bool:
-        """Return True when structured output is configured."""
-        return self.enabled is not None or self.model is not None
-
-    def to_metadata_patch(self) -> JsonObject:
-        """Return the v2 metadata patch represented by this config."""
-        return cast('JsonObject', self.model_dump(mode='json', exclude_none=True))
-
-
-class SwarmAgentConfig(_MetadataPayloadConfig):
-    """Typed swarm roster entry for one member agent."""
-
-    agent_id: str | None = None
-    name: str | None = None
-    description: str | None = None
-    use_as_final_output: bool = False
-    included_nested_synthesis: Literal['auto', True, False] | None = None
-    included_nested_synthesis_guidance: str | None = None
-    has_final_tool: bool = False
-    invocation_tool_id: str | None = None
-    invokes_via_dependency: list[str] = Field(default_factory=list)
-    memory_config: MemoryConfig | None = None
-    memory_defined_skills: list[MemorySkillConfig] = Field(default_factory=list)
-    memory_bound_resources: list[MemoryResourceConfig] = Field(default_factory=list)
-
-
-class SwarmConfig(BaseModel):
-    """Typed swarm orchestration transport config."""
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(extra='forbid')
-
-    invocation_intent: bool | None = None
-    swarm_id: str | None = None
-    swarm_name: str | None = None
-    swarm_description: str | None = None
-    swarm_system_prompt: str | None = None
-    agent_roster: list[SwarmAgentConfig] = Field(default_factory=list)
-    agent_invocation_tool_map: dict[str, str] = Field(default_factory=dict)
-    agent_invocation: bool | None = None
-    use_as_final_output: bool | None = None
-    invoked_agent_id: str | None = None
-    invoked_agent_name: str | None = None
-    included_nested_synthesis: Literal['auto', True, False] | None = None
-    sdk_delivery_mode: str | None = None
-    agent_dependency_context: JsonObject | None = None
-    agent_dependency_context_keys: list[str] | None = None
-    swarm_has_final_tool: bool = False
-
-    def is_configured(self) -> bool:
-        """Return True when at least one swarm option is set."""
-        return bool(self.model_dump(exclude_none=True, exclude_defaults=True))
-
-    def to_metadata_patch(self) -> JsonObject:
-        """Return the v2 metadata patch represented by this config."""
-        return cast('JsonObject', self.model_dump(mode='json', exclude_none=True))
 
 
 class SystemToolsConfig(BaseModel):
@@ -578,31 +432,20 @@ class ProviderMetadata:
 
 __all__ = [
     'AuthMode',
-    'FinalOutputMode',
     'JsonObject',
-    'MemoryAssetsConfig',
     'MemoryConfig',
     'MemoryGraphExtractionConfig',
     'MemoryInsightExtractionConfig',
     'MemoryLevel',
     'MemoryPersistenceMode',
-    'MemoryResourceConfig',
     'MemoryRetrievalConfig',
     'MemorySharingScope',
-    'MemorySkillConfig',
     'MemorySkillExtractionConfig',
     'ModelChoice',
     'ModelConfig',
     'ModelConfigPart',
     'ModelTier',
-    'OrchestrationMode',
     'ProviderCapability',
     'ProviderMetadata',
-    'SessionExecutionConfig',
-    'SessionOrchestrationConfig',
-    'StopStrategy',
-    'StructuredOutputConfig',
-    'SwarmAgentConfig',
-    'SwarmConfig',
     'SystemToolsConfig',
 ]

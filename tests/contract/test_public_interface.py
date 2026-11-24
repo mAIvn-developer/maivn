@@ -184,8 +184,30 @@ V1_PUBLIC_EXPORTS = (
     'stop_all_jobs',
 )
 
+# Exported v1 names that configured nothing: never constructed by the SDK and never
+# sent to the platform. Removed in maivn 3.0.0 (owner ruling 2026-11-20).
+SDK3_REMOVED_SETTING_EXPORTS = frozenset(
+    {
+        'FinalOutputMode',
+        'MCPSoftErrorHandling',
+        'MemoryAssetsConfig',
+        'MemoryResourceConfig',
+        'MemorySkillConfig',
+        'OrchestrationMode',
+        'SessionExecutionConfig',
+        'SessionOrchestrationConfig',
+        'StopStrategy',
+        'StructuredOutputConfig',
+        'SwarmAgentConfig',
+        'SwarmConfig',
+        'ToolOverride',
+    },
+)
+
 TARGET_ROOT_EXPORTS = tuple(
-    name for name in V1_PUBLIC_EXPORTS if name not in V1_CATEGORY_C_ROOT_EXCLUSIONS
+    name
+    for name in V1_PUBLIC_EXPORTS
+    if name not in V1_CATEGORY_C_ROOT_EXCLUSIONS and name not in SDK3_REMOVED_SETTING_EXPORTS
 )
 
 
@@ -240,6 +262,13 @@ def test_public_exports_are_v1_compatible_minus_internal_event_plumbing() -> Non
     # rather than exact equality, so preserving the v2-native names is allowed.
     not_exported = [name for name in TARGET_ROOT_EXPORTS if name not in maivn.__all__]
     assert not_exported == []
+
+
+def test_removed_setting_exports_are_gone_from_the_root() -> None:
+    """Names that configured nothing are no longer importable from ``maivn``."""
+    lingering = [name for name in SDK3_REMOVED_SETTING_EXPORTS if hasattr(maivn, name)]
+
+    assert lingering == []
 
 
 def test_internal_event_plumbing_is_not_reexported_at_root() -> None:

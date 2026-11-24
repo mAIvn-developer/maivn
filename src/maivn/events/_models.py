@@ -155,7 +155,8 @@ class HookDescriptor(BaseModel):
     stage: str | None = None
     """``"before"`` or ``"after"``."""
     status: str | None = None
-    """``"completed"`` or ``"failed"``."""
+    """``"completed"``, ``"failed"``, or ``"blocked"`` when a before hook
+    raised ``ToolBlockedError`` and the tool call was refused."""
     error: str | None = None
     """User-facing error message when ``status == "failed"``."""
     elapsed_ms: int | None = None

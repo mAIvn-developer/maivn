@@ -78,8 +78,6 @@ from maivn._internal.compat.logging import configure_logging, get_logger
 from maivn._internal.compat.mcp import (
     MCPAutoSetup,
     MCPServer,
-    MCPSoftErrorHandling,
-    ToolOverride,
 )
 from maivn._internal.compat.memory_read_models import (
     MemoryInsightOrigin,
@@ -98,33 +96,22 @@ from maivn._internal.compat.memory_read_models import (
 )
 from maivn._internal.compat.options import (
     AuthMode,
-    FinalOutputMode,
-    MemoryAssetsConfig,
     MemoryConfig,
     MemoryGraphExtractionConfig,
     MemoryInsightExtractionConfig,
     MemoryLevel,
     MemoryPersistenceMode,
-    MemoryResourceConfig,
     MemoryRetrievalConfig,
     MemorySharingScope,
-    MemorySkillConfig,
     MemorySkillExtractionConfig,
     ModelChoice,
     ModelConfig,
     ModelConfigPart,
     ModelTier,
-    OrchestrationMode,
     PlanningChoice,
     PlanningTier,
     ProviderCapability,
     ProviderMetadata,
-    SessionExecutionConfig,
-    SessionOrchestrationConfig,
-    StopStrategy,
-    StructuredOutputConfig,
-    SwarmAgentConfig,
-    SwarmConfig,
     SystemToolsConfig,
 )
 from maivn._internal.compat.permissions import (
@@ -163,6 +150,7 @@ from maivn._internal.compat.scheduling import (
     stop_all_jobs,
 )
 from maivn._internal.compat.tooling import ToolingScopeMixin, toolify_options, toolset_options
+from maivn._internal.concurrent_jobs import ConcurrentJobsLimitError
 from maivn._internal.config import ClientConfig
 from maivn._internal.decisions.dependencies import depends_on_decision
 from maivn._internal.errors import (
@@ -172,6 +160,7 @@ from maivn._internal.errors import (
     MaivnHTTPError,
     MaivnSDKError,
     ResourceRegistrationError,
+    ToolBlockedError,
 )
 from maivn._internal.memory import (
     MemoryDeleteResponse,
@@ -271,6 +260,7 @@ __all__ = [  # noqa: RUF022 - preserve the established public export grouping.
     'AsyncContextError',
     'BoundThread',
     'ClientConfig',
+    'ConcurrentJobsLimitError',
     'ConfigurationError',
     'DurableBoundaryRefusedError',
     'InvokeResponse',
@@ -320,6 +310,7 @@ __all__ = [  # noqa: RUF022 - preserve the established public export grouping.
     'ThreadAccepted',
     'ThreadCheckpoint',
     'ThreadState',
+    'ToolBlockedError',
     'TransientVaultClientProof',
     'Trigger',
     'TriggerFireReceipt',
@@ -367,9 +358,7 @@ __all__ = [  # noqa: RUF022 - preserve the established public export grouping.
     'ClientBuilder',
     'MCPAutoSetup',
     'MCPServer',
-    'MCPSoftErrorHandling',
     'Swarm',
-    'ToolOverride',
     'OrganizationMemoryPolicy',
     'OrganizationMemoryPurgeResult',
     'MemoryPersistenceCeiling',
@@ -407,14 +396,11 @@ __all__ = [  # noqa: RUF022 - preserve the established public export grouping.
     'PrivateData',
     'MemoryConfig',
     'MemoryGraphExtractionConfig',
-    'MemoryAssetsConfig',
     'MemoryInsightExtractionConfig',
     'MemoryLevel',
     'MemoryPersistenceMode',
-    'MemoryResourceConfig',
     'MemoryRetrievalConfig',
     'MemorySharingScope',
-    'MemorySkillConfig',
     'MemorySkillExtractionConfig',
     'ModelChoice',
     'ModelConfig',
@@ -422,14 +408,6 @@ __all__ = [  # noqa: RUF022 - preserve the established public export grouping.
     'ModelTier',
     'PlanningChoice',
     'PlanningTier',
-    'FinalOutputMode',
-    'OrchestrationMode',
-    'SessionExecutionConfig',
-    'SessionOrchestrationConfig',
-    'StopStrategy',
-    'StructuredOutputConfig',
-    'SwarmAgentConfig',
-    'SwarmConfig',
     'SystemToolsConfig',
     'RedactedMessage',
     'RedactionPreviewRequest',

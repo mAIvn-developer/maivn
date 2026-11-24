@@ -89,7 +89,9 @@ class HostedJobsClient:
             **invocation_options((), private_data=private_data, force_final_tool=False),
         }
         payload = {**job.model_dump(mode='json'), 'invoke': invoke}
-        return HostedJobStatus.model_validate(await self._http().post('/v1/jobs', payload))
+        return HostedJobStatus.model_validate(
+            await self._http().post_run_start('/v1/jobs', payload)
+        )
 
     def get(self, session_id: str) -> HostedJobStatus:
         """Read durable shielded progress/output after disconnect or owner loss."""

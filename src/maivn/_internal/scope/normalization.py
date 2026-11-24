@@ -10,7 +10,6 @@ from pydantic import BaseModel
 from maivn._internal.compat.mcp import MCPServer
 from maivn._internal.compat.options import (
     MemoryConfig,
-    SessionOrchestrationConfig,
     SystemToolsConfig,
 )
 from maivn._internal.compat.privacy import PrivateData
@@ -141,11 +140,6 @@ def coerce_optional_memory_config(value: object) -> MemoryConfig | None:
 def coerce_system_tools_config(value: object) -> SystemToolsConfig:
     """Coerce v1 system_tools_config constructor input into the compat model."""
     return _coerce_config(value, SystemToolsConfig, 'system_tools_config')
-
-
-def coerce_orchestration_config(value: object) -> SessionOrchestrationConfig:
-    """Coerce v1 orchestration_config constructor input into the compat model."""
-    return _coerce_config(value, SessionOrchestrationConfig, 'orchestration_config')
 
 
 def normalize_private_data(

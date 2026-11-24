@@ -16,7 +16,6 @@ from maivn import (
     ClientConfig,
     ModelChoice,
     ModelConfig,
-    SessionOrchestrationConfig,
     SystemToolsConfig,
 )
 from maivn.messages import HumanMessage, SystemMessage
@@ -137,11 +136,10 @@ def test_empty_config_overrides_add_no_wire_fields() -> None:
         {},
         'hello',
         system_tools_config=SystemToolsConfig(),
-        orchestration_config=SessionOrchestrationConfig(),
     )
 
     assert 'system_tools_config' not in body
-    assert 'orchestration_config' not in body
+    assert 'max_cycles' not in body['run_config']
     assert body['run_config'] == {
         'user_id': 'sdk-user',
         'thread_id': 'thr-opts',

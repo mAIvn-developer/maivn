@@ -84,6 +84,7 @@ from maivn._internal.private_data_store import (
     merged_private_data,
     persistable_pairs,
 )
+from maivn._internal.removed_settings import REMOVED_CLIENT_SETTINGS, refuse_removed_keywords
 from maivn._internal.reporting.stream_events import StreamEventProjector
 from maivn._internal.resources import ResourcesClient
 from maivn._internal.skills import SkillsClient
@@ -297,6 +298,7 @@ class Client:
             context={'preview': preview},
         )
 
+    @refuse_removed_keywords('Client()', REMOVED_CLIENT_SETTINGS)
     def __init__(  # noqa: PLR0913 - v1-compatible constructor accepts public options.
         self,
         api_key: str | None = None,
@@ -313,8 +315,7 @@ class Client:
         timeout: float | None = None,
         thread_id: str | None = None,
         tool_execution_timeout: float | None = None,
-        dependency_wait_timeout: float | None = None,
-        total_execution_timeout: float | None = None,
+        concurrent_jobs_wait_seconds: float | None = None,
         default_user_id: str | None = None,
         private_data_store: PrivateDataStore | AutoVault | None = AUTO_VAULT,
         local_vault: LocalVaultConfig | None = None,
@@ -330,9 +331,20 @@ class Client:
         """Create a client from explicit config or SDK env-backed sources.
 
         ``timeout`` is the v1 spelling of ``timeout_seconds``. When both spellings
-        are supplied they must agree. The remaining v1 execution settings are kept
-        in :attr:`config`; only ``thread_id`` and the HTTP timeout are live against
-        the current v2 wire contract.
+        are supplied they must agree.
+
+        ``tool_execution_timeout`` is how many seconds each SDK tool may run before
+        the platform ends it with a timeout (default 600, which is also the most a
+        tool can be given). It also bounds how long a human-approval tool waits.
+        ``RunOptions.tool_execution_timeout`` overrides it for one run.
+
+        ``concurrent_jobs_wait_seconds`` is how long, in total, a run start or an
+        answer that resumes a paused run (an approval or interrupt response) may
+        wait when the platform refuses it because the organization already has
+        as many runs in progress as its plan allows (default 60, at most 600).
+        The SDK waits the time the platform asks for and sends the same request
+        again; when the budget is spent it raises ``ConcurrentJobsLimitError``.
+        ``0`` raises at once.
 
         Set ``restore_private_values=False`` to receive placeholder-only final
         text and structured results. The API still resolves SDK tool-call
@@ -359,8 +371,7 @@ class Client:
                 timeout_seconds=resolved_timeout,
                 thread_id=thread_id,
                 tool_execution_timeout=tool_execution_timeout,
-                dependency_wait_timeout=dependency_wait_timeout,
-                total_execution_timeout=total_execution_timeout,
+                concurrent_jobs_wait_seconds=concurrent_jobs_wait_seconds,
                 default_user_id=default_user_id,
             )
         else:
@@ -370,8 +381,7 @@ class Client:
                     ('timeout_seconds', resolved_timeout),
                     ('thread_id', thread_id),
                     ('tool_execution_timeout', tool_execution_timeout),
-                    ('dependency_wait_timeout', dependency_wait_timeout),
-                    ('total_execution_timeout', total_execution_timeout),
+                    ('concurrent_jobs_wait_seconds', concurrent_jobs_wait_seconds),
                     ('default_user_id', default_user_id),
                 )
                 if value is not None
@@ -388,7 +398,13 @@ class Client:
         # the caller injects its own, pays it once per event loop instead. It
         # keeps one pool per loop (see `LoopLocalTransport`): a shared pool made
         # a mid-run interrupt answer wait for the run's own open stream.
-        default_transport = transport if transport is not None else LoopLocalTransport()
+        # Only pools this client built are its to release; an injected transport is
+        # the caller's.
+        self._owned_transport: LoopLocalTransport | None = None
+        if transport is None:
+            self._owned_transport = default_transport = LoopLocalTransport()
+        else:
+            default_transport = transport
         self._transport = default_transport
         _control_transport, _event_transport = _internal_transport_overrides
         self._control_transport = (
@@ -452,19 +468,24 @@ class Client:
         return self.config.thread_id
 
     @property
-    def tool_execution_timeout(self) -> float | None:
-        """Return the retained v1 per-tool timeout configuration."""
+    def tool_execution_timeout(self) -> float:
+        """Return the seconds each SDK tool may run before the platform ends it."""
         return self.config.tool_execution_timeout
 
     @property
-    def dependency_wait_timeout(self) -> float | None:
-        """Return the retained v1 dependency wait timeout configuration."""
-        return self.config.dependency_wait_timeout
+    def concurrent_jobs_wait_seconds(self) -> float:
+        """Return how long a run start or resume may wait out concurrent-job refusals."""
+        return self.config.concurrent_jobs_wait_seconds
 
-    @property
-    def total_execution_timeout(self) -> float | None:
-        """Return the retained v1 total execution timeout configuration."""
-        return self.config.total_execution_timeout
+    def _release_transports(self) -> None:
+        """Let go of the connection pools this client built; its scope's close() calls it.
+
+        Each pool already closes its connections when its last request ends, so
+        this drops the pools themselves. A later request builds a fresh one. A
+        transport the caller injected is never touched.
+        """
+        if self._owned_transport is not None:
+            self._owned_transport.release_pools()
 
     def cancel(self, session_id: str) -> None:
         """Cancel one active server-owned invocation."""
@@ -858,7 +879,9 @@ class Client:
             **invocation_payload,
         }
         return ThreadAccepted.model_validate(
-            await self._http(timeout_seconds=resolved_options.timeout).post(THREADS_PATH, payload),
+            await self._http(timeout_seconds=resolved_options.timeout).post_run_start(
+                THREADS_PATH, payload
+            ),
         )
 
     def post_thread_message(  # noqa: PLR0913 - mirrors invocation runtime options.
@@ -921,7 +944,9 @@ class Client:
             },
         ):
             return ThreadAccepted.model_validate(
-                await self._http(timeout_seconds=resolved_options.timeout).post(path, payload),
+                await self._http(timeout_seconds=resolved_options.timeout).post_run_start(
+                    path, payload
+                ),
             )
 
     def time_travel_thread(  # noqa: PLR0913 - mirrors invocation runtime options.
@@ -1012,7 +1037,7 @@ class Client:
             payload['branch_from_message_id'] = branch_from_message_id
         path = THREAD_TIME_TRAVEL_PATH.format(thread_id=thread_id)
         return ThreadAccepted.model_validate(
-            await self._http(timeout_seconds=options.timeout).post(path, payload),
+            await self._http(timeout_seconds=options.timeout).post_run_start(path, payload),
         )
 
     def time_travel_thread_stream(  # noqa: PLR0913 - mirrors the invoke stream contract.
@@ -1150,7 +1175,8 @@ class Client:
         """Submit a thread approval decision asynchronously."""
         payload = decision.model_dump(mode='json', exclude_none=True)
         path = THREAD_APPROVALS_PATH.format(thread_id=thread_id, interrupt_id=interrupt_id)
-        return ThreadAccepted.model_validate(await self._http().post(path, payload))
+        # Answering resumes a paused run, so it waits out the concurrent-job limit too.
+        return ThreadAccepted.model_validate(await self._http().post_run_start(path, payload))
 
     def submit_interrupt_response(
         self,
@@ -1192,7 +1218,8 @@ class Client:
             thread_id=thread_id,
             interrupt_id=interrupt_id,
         )
-        return ThreadAccepted.model_validate(await self._http().post(path, payload))
+        # Answering resumes a paused run, so it waits out the concurrent-job limit too.
+        return ThreadAccepted.model_validate(await self._http().post_run_start(path, payload))
 
     def session_usage(self, session_id: str) -> ProviderUsage:
         """Fetch provider-reported usage for a session and the work it started."""
@@ -1261,6 +1288,7 @@ class Client:
             private_data=private_data,
             force_final_tool=force_final_tool,
             swarm_members=swarm_members,
+            tool_timeout_seconds=options.tool_execution_timeout,
         )
         payload: dict[str, object] = {
             'messages': message_payloads(messages),
@@ -1272,7 +1300,7 @@ class Client:
         _log_invocation_contract(invocation_payload)
         # Reject conflicting broker targets before any invoke is dispatched.
         invocation_tools(tools, swarm_members)
-        _merge_swarm_roster(payload, swarm_members)
+        _merge_swarm_roster(payload, swarm_members, options.tool_execution_timeout)
         with sdk_operation(
             'run.start',
             attributes={
@@ -1281,7 +1309,9 @@ class Client:
             },
         ):
             return InvokeAccepted.model_validate(
-                await self._http(timeout_seconds=options.timeout).post(INVOKE_PATH, payload),
+                await self._http(timeout_seconds=options.timeout).post_run_start(
+                    INVOKE_PATH, payload
+                ),
             )
 
     async def _stream_path(
@@ -1371,6 +1401,7 @@ class Client:
                 self.config.timeout_seconds if timeout_seconds is None else timeout_seconds
             ),
             transport=self._transport,
+            run_start_wait_seconds=self.config.concurrent_jobs_wait_seconds,
         )
 
     def control_http(self) -> HttpJsonClient:
@@ -1405,8 +1436,6 @@ class Client:
         defaults = {
             'timeout': self.config.timeout_seconds,
             'tool_execution_timeout': self.config.tool_execution_timeout,
-            'dependency_wait_timeout': self.config.dependency_wait_timeout,
-            'total_execution_timeout': self.config.total_execution_timeout,
             'client_timezone': self._client_timezone,
             'sdk_deployment_timezone': os.getenv('MAIVN_DEPLOYMENT_TIMEZONE'),
         }
@@ -1473,6 +1502,7 @@ def _thread_invocation_payload(
         private_data=private_data,
         force_final_tool=force_final_tool,
         swarm_members=swarm_members,
+        tool_timeout_seconds=options.tool_execution_timeout,
     )
     payload = {
         **skill_selection_payload(options),
@@ -1481,17 +1511,21 @@ def _thread_invocation_payload(
     _log_invocation_contract(invocation_payload)
     # Reject conflicting broker targets before any invoke is dispatched.
     invocation_tools(tools, swarm_members)
-    _merge_swarm_roster(payload, swarm_members)
+    _merge_swarm_roster(payload, swarm_members, options.tool_execution_timeout)
     return payload
 
 
-def _merge_swarm_roster(payload: dict[str, object], swarm_members: Sequence[object]) -> None:
+def _merge_swarm_roster(
+    payload: dict[str, object],
+    swarm_members: Sequence[object],
+    tool_timeout_seconds: float | None = None,
+) -> None:
     """Fold the swarm roster into the invoke body, merging with any delegate agents.
 
     Tool-level delegation and a swarm roster can name the same agent; the roster's spec
     wins because it carries the fuller declaration (final-output flag, peer edges).
     """
-    roster = swarm_roster_payload(swarm_members)
+    roster = swarm_roster_payload(swarm_members, tool_timeout_seconds=tool_timeout_seconds)
     if not roster:
         return
     existing = payload.get('agents')

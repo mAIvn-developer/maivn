@@ -16,11 +16,9 @@ from maivn import Agent, Client, ClientConfig
 JsonObject: TypeAlias = dict[str, Any]
 Handler: TypeAlias = Callable[[httpx.Request], httpx.Response]
 AGENT_TIMEOUT = 17.0
-AGENT_MAX_RESULTS = 7
+AGENT_MAX_CYCLES = 7
 CLIENT_TIMEOUT = 11.0
 TOOL_TIMEOUT = 12.0
-DEPENDENCY_TIMEOUT = 13.0
-TOTAL_TIMEOUT = 14.0
 
 
 def test_agent_accepts_all_v1_constructor_options() -> None:
@@ -31,12 +29,12 @@ def test_agent_accepts_all_v1_constructor_options() -> None:
         name='compat-agent',
         client=client,
         timeout=AGENT_TIMEOUT,
-        max_results=AGENT_MAX_RESULTS,
+        max_cycles=AGENT_MAX_CYCLES,
         force_final_tool=True,
     )
 
     assert agent.timeout == AGENT_TIMEOUT
-    assert agent.max_results == AGENT_MAX_RESULTS
+    assert agent.max_cycles == AGENT_MAX_CYCLES
     assert agent.force_final_tool is True
     assert agent.included_nested_synthesis == 'auto'
 
@@ -45,7 +43,7 @@ def test_agent_accepts_all_v1_constructor_options() -> None:
     ('kwargs', 'attribute', 'expected'),
     [
         ({'timeout': 11.0}, 'timeout', 11.0),
-        ({'max_results': 3}, 'max_results', 3),
+        ({'max_cycles': 3}, 'max_cycles', 3),
         ({'force_final_tool': True}, 'force_final_tool', True),
         ({'included_nested_synthesis': False}, 'included_nested_synthesis', False),
     ],
@@ -107,15 +105,11 @@ def test_client_accepts_v1_constructor_options_and_applies_defaults() -> None:
         timeout=CLIENT_TIMEOUT,
         thread_id='thr-default',
         tool_execution_timeout=TOOL_TIMEOUT,
-        dependency_wait_timeout=DEPENDENCY_TIMEOUT,
-        total_execution_timeout=TOTAL_TIMEOUT,
     )
 
     assert client.config.timeout_seconds == CLIENT_TIMEOUT
     assert client.config.thread_id == 'thr-default'
     assert client.config.tool_execution_timeout == TOOL_TIMEOUT
-    assert client.config.dependency_wait_timeout == DEPENDENCY_TIMEOUT
-    assert client.config.total_execution_timeout == TOTAL_TIMEOUT
 
 
 @pytest.mark.parametrize(
@@ -124,8 +118,6 @@ def test_client_accepts_v1_constructor_options_and_applies_defaults() -> None:
         ({'timeout': 5.0}, 'timeout_seconds', 5.0),
         ({'thread_id': 'thr-one'}, 'thread_id', 'thr-one'),
         ({'tool_execution_timeout': 6.0}, 'tool_execution_timeout', 6.0),
-        ({'dependency_wait_timeout': 7.0}, 'dependency_wait_timeout', 7.0),
-        ({'total_execution_timeout': 8.0}, 'total_execution_timeout', 8.0),
     ],
 )
 def test_client_accepts_each_v1_constructor_option_individually(

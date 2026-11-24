@@ -15,8 +15,16 @@ from dataclasses import dataclass, field
 from typing import ClassVar, Literal, Protocol, TypeAlias, cast
 
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    field_validator,
+    model_validator,
+)
 
+from maivn._internal.removed_settings import refuse_removed_fields
 from maivn._internal.tls import tls_context
 
 JsonObject: TypeAlias = dict[str, object]
@@ -376,7 +384,7 @@ def _stdio_environment(server: MCPServer) -> dict[str, str]:
 class MCPAutoSetup(BaseModel):
     """Auto-setup instructions for local stdio MCP servers."""
 
-    model_config: ClassVar[ConfigDict] = ConfigDict(populate_by_name=True)
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra='forbid', populate_by_name=True)
 
     provider: Literal['uvx'] = 'uvx'
     package: str
@@ -386,8 +394,16 @@ class MCPAutoSetup(BaseModel):
     # release breaks it -- e.g. mcp-server-fetch against the mcp 2.x rename.
     with_packages: list[str] = Field(default_factory=list)
     env: dict[str, str] | None = None
-    working_dir: str | None = None
     uvx_command: str | None = None
+
+    @model_validator(mode='before')
+    @classmethod
+    def _refuse_removed_settings(cls, data: object) -> object:
+        return refuse_removed_fields(
+            'MCPAutoSetup',
+            {'working_dir': 'it was never applied; set MCPServer.working_dir'},
+            data,
+        )
 
     @field_validator('package')
     @classmethod
@@ -404,63 +420,24 @@ class MCPAutoSetup(BaseModel):
         return command, [*with_args, self.package, *self.args]
 
 
-class MCPSoftErrorHandling(BaseModel):
-    """Configuration for retrying MCP tools that signal soft failures."""
-
-    model_config: ClassVar[ConfigDict] = ConfigDict(populate_by_name=True)
-
-    enabled: bool = False
-    keys: list[str] = Field(default_factory=lambda: ['Note', 'Information', 'Error Message'])
-    max_retries: int = 1
-    initial_backoff_seconds: float = 5.0
-    max_backoff_seconds: float = 60.0
-
-    @field_validator('max_retries')
-    @classmethod
-    def _validate_max_retries(cls, value: int) -> int:
-        if value < 0:
-            message = 'max_retries must be >= 0'
-            raise ValueError(message)
-        return value
-
-
-@dataclass(frozen=True)
-class ToolOverride:
-    """Per-tool configuration applied at registration time."""
-
-    name: str | None = None
-    description: str | None = None
-    tags: tuple[str, ...] | list[str] | None = None
-    metadata: dict[str, object] | None = None
-    always_execute: bool | None = None
-    final_tool: bool | None = None
-    default_args: dict[str, object] | None = None
-    dependencies: tuple[object, ...] | list[object] | None = None
-    output_schema: object | None = None
-    before_execute: object | None = None
-    after_execute: object | None = None
-
-    def is_empty(self) -> bool:
-        """Return True when no override field is set."""
-        return (
-            self.name is None
-            and self.description is None
-            and not self.tags
-            and not self.metadata
-            and self.always_execute is None
-            and self.final_tool is None
-            and not self.default_args
-            and not self.dependencies
-            and self.output_schema is None
-            and self.before_execute is None
-            and self.after_execute is None
-        )
+_REMOVED_SERVER_FIELDS = {
+    'tool_overrides': (
+        'overrides were never applied; use tool_name_prefix, tool_defaults and '
+        'injected_tool_args, or wrap the call in your own @toolify tool'
+    ),
+    'raise_on_tool_error': (
+        "it was never read; a server's protocol error raises, and a tool's own error "
+        'result is returned to the model'
+    ),
+    'soft_error_handling': 'soft-error retries were never run; it has no replacement',
+}
 
 
 class MCPServer(BaseModel):
     """MCP server registration metadata."""
 
     model_config: ClassVar[ConfigDict] = ConfigDict(
+        extra='forbid',
         arbitrary_types_allowed=True,
         populate_by_name=True,
     )
@@ -485,16 +462,18 @@ class MCPServer(BaseModel):
     tool_defaults: dict[str, JsonObject] | None = None
     injected_tool_args: JsonObject | None = None
     model_visible_tool_args: list[str] | None = None
-    tool_overrides: dict[str, ToolOverride] | None = None
     max_calls_per_minute: int | None = None
     max_calls_per_day: int | None = None
     request_timeout_seconds: float | None = None
     stdio_response_timeout_seconds: float | None = None
-    raise_on_tool_error: bool = False
     auto_setup: MCPAutoSetup | None = None
-    soft_error_handling: MCPSoftErrorHandling | None = None
     _runtime: _MCPRuntime | None = PrivateAttr(default=None)
     _call_budget: _CallBudget | None = PrivateAttr(default=None)
+
+    @model_validator(mode='before')
+    @classmethod
+    def _refuse_removed_settings(cls, data: object) -> object:
+        return refuse_removed_fields('MCPServer', _REMOVED_SERVER_FIELDS, data)
 
     @field_validator('name', 'tool_name_separator')
     @classmethod
@@ -562,12 +541,6 @@ class MCPServer(BaseModel):
         }
         return frozenset(hidden)
 
-    def resolve_tool_override(self, mcp_tool_name: str) -> ToolOverride | None:
-        """Resolve a registration override for a raw MCP tool name."""
-        if self.tool_overrides is None:
-            return None
-        return self.tool_overrides.get(mcp_tool_name)
-
     def list_tools(self) -> list[JsonObject]:
         """Discover tools from the configured MCP transport."""
         return self._get_runtime().list_tools()
@@ -605,6 +578,4 @@ __all__ = [
     'JsonObject',
     'MCPAutoSetup',
     'MCPServer',
-    'MCPSoftErrorHandling',
-    'ToolOverride',
 ]

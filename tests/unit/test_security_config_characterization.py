@@ -245,24 +245,18 @@ def test_optional_settings_keep_defaults_unless_supplied() -> None:
         default.timeout_seconds,
         default.thread_id,
         default.tool_execution_timeout,
-        default.dependency_wait_timeout,
-        default.total_execution_timeout,
-    ) == (30.0, None, 900.0, 300.0, 7200.0)
+    ) == (30.0, None, 600.0)
     custom = ClientConfig.from_sources(
         api_key='k',
         timeout_seconds=1.5,
         thread_id='thread-1',
         tool_execution_timeout=2.0,
-        dependency_wait_timeout=3.0,
-        total_execution_timeout=4.0,
     )
     assert (
         custom.timeout_seconds,
         custom.thread_id,
         custom.tool_execution_timeout,
-        custom.dependency_wait_timeout,
-        custom.total_execution_timeout,
-    ) == (1.5, 'thread-1', 2.0, 3.0, 4.0)
+    ) == (1.5, 'thread-1', 2.0)
 
 
 def test_config_repr_and_validation_errors_hide_the_key() -> None:

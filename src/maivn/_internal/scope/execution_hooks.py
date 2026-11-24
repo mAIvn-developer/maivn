@@ -501,6 +501,9 @@ def _fire_scope_hooks(
         try:
             binding.hook(payload)
         except Exception as exc:
+            # ToolBlockedError included: a 'scope' or swarm 'agent' boundary
+            # surrounds a whole invocation or an already-admitted member, so
+            # there is no single tool call here to refuse.
             hook_error = safe_hook_error(exc)
             logger.exception('scope execution hook failed (stage=%s)', stage)
         firings.append(

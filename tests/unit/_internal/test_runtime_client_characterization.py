@@ -155,15 +155,11 @@ def test_client_exposes_v1_execution_settings_from_overrides() -> None:
         timeout=7,
         thread_id='thr-default',
         tool_execution_timeout=1.5,
-        dependency_wait_timeout=2.5,
-        total_execution_timeout=3.5,
         client_timezone='UTC',
     )
     assert (client.timeout, client.timeout_seconds) == (7, 7)
     assert client.thread_id == 'thr-default'
     assert client.tool_execution_timeout == 1.5  # noqa: PLR2004 - echoed override.
-    assert client.dependency_wait_timeout == 2.5  # noqa: PLR2004 - echoed override.
-    assert client.total_execution_timeout == 3.5  # noqa: PLR2004 - echoed override.
     assert client.client_timezone == 'UTC'
 
 

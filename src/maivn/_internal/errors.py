@@ -54,6 +54,35 @@ class DurableBoundaryRefusedError(MaivnSDKError):
         super().__init__(detail)
 
 
+class ToolBlockedError(MaivnSDKError):
+    """Raise from a ``before_execute`` hook to refuse one tool call.
+
+    The tool does not run. The model receives a refusal for that call with the
+    code ``tool_blocked_by_hook`` and this reason, and the run continues. The
+    reason is plain text written for the model and kept with the run, so it must
+    not contain private values. When the call could carry private data (run
+    private data, a private-data dependency or a private workspace) it is
+    replaced with fixed text, because the hook sees resolved values.
+
+    Only a hook that runs around a single local tool call can block: per-tool
+    hooks and scope hooks in ``hook_execution_mode='tool'``. Raised anywhere
+    else (an ``after_execute`` hook, a ``'scope'`` or swarm ``'agent'`` mode
+    hook, or the tool body itself) it is handled like any other exception.
+    """
+
+    def __init__(self, reason: str) -> None:
+        """Create the refusal; ``reason`` must be non-blank plain text."""
+        if not isinstance(reason, str):  # pyright: ignore[reportUnnecessaryIsInstance] - runtime guard.
+            message = 'ToolBlockedError reason must be a string'
+            raise TypeError(message)
+        cleaned = reason.strip()
+        if not cleaned:
+            message = 'ToolBlockedError reason must not be blank'
+            raise ValueError(message)
+        self.reason = cleaned
+        super().__init__(cleaned)
+
+
 class MaivnHTTPError(MaivnSDKError):
     """Raised for typed non-2xx mAIvn API responses.
 
@@ -107,4 +136,5 @@ __all__ = [
     'MaivnHTTPError',
     'MaivnSDKError',
     'ResourceRegistrationError',
+    'ToolBlockedError',
 ]

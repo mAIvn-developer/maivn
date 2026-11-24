@@ -29,7 +29,6 @@ from maivn import (
     PrivateData,
     ResourceRegistrationError,
     RunOptions,
-    SessionOrchestrationConfig,
     Skill,
     SkillSet,
     SkillStep,
@@ -714,7 +713,6 @@ def test_agent_invoke_accepts_per_call_runtime_options() -> None:
         model='fast',
         memory_config={'enabled': False},
         system_tools_config={'allowed_tools': []},
-        orchestration_config={'allow_reevaluate_loop': True},
         options=RunOptions(thread_id='thr-runtime'),
     )
 
@@ -784,7 +782,6 @@ def test_followup_builder_is_inline_and_preserves_the_invoke_keyword_surface() -
         model='fast',
         memory_config={'enabled': False},
         system_tools_config={'allowed_tools': []},
-        orchestration_config={'allow_reevaluate_loop': True},
         options=RunOptions(thread_id='thr-followup'),
         origin='studio',
     )
@@ -1528,7 +1525,6 @@ def test_structured_output_builder_forwards_per_call_runtime_options() -> None:
         targeted_tools=['selected'],
         model='fast',
         system_tools_config={'allowed_tools': []},
-        orchestration_config={'allow_reevaluate_loop': True},
         options=RunOptions(thread_id='thr-structured-options'),
     )
 
@@ -2018,7 +2014,6 @@ def test_structured_output_forces_the_model_as_a_final_tool(
                 'hello',
                 structured_output=FinalAnswer,
                 system_tools_config=system_policy,
-                metadata={'structured_output_intent': False},
             )
         )
 
@@ -2106,7 +2101,6 @@ def test_agent_accepts_v1_constructor_compat_options() -> None:
         approved_compose_argument_targets=['validate_query.query'],
         allow_private_data_placeholders=True,
     )
-    orchestration_config = SessionOrchestrationConfig(allow_reevaluate_loop=True)
     skill_spec: dict[str, object] = {
         'skill_id': 'support-triage-v1',
         'name': 'support_triage',
@@ -2128,8 +2122,8 @@ def test_agent_accepts_v1_constructor_compat_options() -> None:
         memory_config=memory_config,
         private_data=[PrivateData(value='Maria Santos', name='customer_name')],
         system_tools_config=system_tools_config,
-        orchestration_config=orchestration_config,
         allow_private_in_system_tools=True,
+        max_cycles=7,
         use_as_final_output=True,
         included_nested_synthesis=False,
         tools=[lookup_case],
@@ -2144,9 +2138,8 @@ def test_agent_accepts_v1_constructor_compat_options() -> None:
     assert system_tools_config.to_metadata_patch()['approved_compose_argument_targets'] == [
         'validate_query.query'
     ]
-    assert agent.orchestration_config == orchestration_config
+    assert agent.max_cycles == 7  # noqa: PLR2004 - the cap the agent was given.
     assert agent.resolve_system_tools_config().allow_private_data is True
-    assert agent.resolve_orchestration_config().allow_reevaluate_loop is True
     assert agent.use_as_final_output is True
     assert agent.included_nested_synthesis is False
     assert [tool.name for tool in agent.list_tools()] == ['lookup_case']

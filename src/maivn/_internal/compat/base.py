@@ -33,7 +33,7 @@ from maivn._internal.compat.scheduling import (
 from maivn._internal.triggers import TriggerInvocationBuilder
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
     from datetime import datetime, timezone
 
     from maivn_contracts.scenarios.model import (
@@ -558,7 +558,22 @@ class BaseScope:
         return self.on(FireTriggerToolSource(kind='fire_trigger_tool', phase='phase_4'))
 
     def close(self) -> None:
-        """Release scope resources when available."""
+        """Release what this scope opened itself; safe to call more than once.
+
+        Stops the scope's own MCP servers (each starts again on its next use) and,
+        when the scope built its own ``Client``, lets go of that client's connection
+        pools. A ``Client`` that was passed in, and a swarm's member agents, are left
+        alone: they belong to whoever made them, so close them there.
+        """
+        servers = cast('Sequence[object]', getattr(self, 'mcp_servers', ()))
+        for server in servers:
+            close_server = getattr(server, 'close', None)
+            if callable(close_server):
+                close_server()
+        if getattr(self, '_owns_client', False) is True:
+            release = getattr(getattr(self, 'client', None), '_release_transports', None)
+            if callable(release):
+                release()
 
 
 def _remote_jitter_seconds(value: JitterSpec | timedelta | float | None) -> int:

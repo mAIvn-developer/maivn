@@ -81,7 +81,6 @@ CONSUMER_PRIVATE_NAMES = (
     'maivn._internal.compat.invocation:response_from_stream_events',
     'maivn._internal.compat.invocation:run_batch',
     'maivn._internal.compat.options:MemoryConfig',
-    'maivn._internal.compat.options:SessionOrchestrationConfig',
     'maivn._internal.compat.options:SystemToolsConfig',
     'maivn._internal.compat.privacy:PIIWhitelist',
     'maivn._internal.compat.privacy:RedactedMessage',

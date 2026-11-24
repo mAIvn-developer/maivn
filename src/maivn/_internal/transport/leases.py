@@ -122,6 +122,16 @@ class LoopLocalTransport(httpx.AsyncBaseTransport):
     async def aclose(self) -> None:
         await self.for_current_loop().aclose()
 
+    def release_pools(self) -> None:
+        """Forget every per-loop pool; the next request on any loop builds a new one.
+
+        A lease closes its pool's connections when its last user finishes, so this
+        only drops idle pool objects. A request still in flight keeps the pool it
+        holds until it ends.
+        """
+        with self._lock:
+            self._pools.clear()
+
 
 _states: WeakKeyDictionary[httpx.AsyncBaseTransport, _PoolState] = WeakKeyDictionary()
 _states_lock = Lock()

@@ -17,11 +17,11 @@ from maivn._internal.errors import DurableBoundaryRefusedError, MaivnSDKError
 from maivn._internal.event_message import message_from_event
 from maivn._internal.models import InvokeResponse, JsonObject, StreamEvent
 from maivn._internal.private_placeholders import project_private_restorations
+from maivn._internal.removed_settings import REMOVED_CALL_SETTINGS, refuse_removed_keywords
 
 if TYPE_CHECKING:
     from maivn._internal.compat.options import (
         ModelConfig,
-        SessionOrchestrationConfig,
         SystemToolsConfig,
     )
     from maivn._internal.decisions.flow import DecisionInvocationBuilder
@@ -75,6 +75,7 @@ class StructuredOutputInvocationBuilder:
         scope = configure(**kwargs)
         return StructuredOutputInvocationBuilder(scope, self._model)
 
+    @refuse_removed_keywords('structured_output(...).invoke()', REMOVED_CALL_SETTINGS)
     def invoke(
         self,
         messages: object,
@@ -84,12 +85,11 @@ class StructuredOutputInvocationBuilder:
         thread_id: str | None = None,
         verbose: bool = False,
         reasoning: str | None = None,
-        metadata: Mapping[str, object] | None = None,
         memory_config: object | None = None,
         allow_private_in_system_tools: bool | None = None,
         model: str | ModelConfig | None = None,
         system_tools_config: SystemToolsConfig | Mapping[str, object] | None = None,
-        orchestration_config: SessionOrchestrationConfig | Mapping[str, object] | None = None,
+        max_cycles: int | None = None,
         stream_response: bool = False,
         options: RunOptions | None = None,
         origin: str | None = None,
@@ -104,17 +104,17 @@ class StructuredOutputInvocationBuilder:
             thread_id=thread_id,
             verbose=verbose,
             reasoning=reasoning,
-            metadata=metadata,
             memory_config=memory_config,
             allow_private_in_system_tools=allow_private_in_system_tools,
             model=model,
             system_tools_config=system_tools_config,
-            orchestration_config=orchestration_config,
+            max_cycles=max_cycles,
             stream_response=stream_response,
             options=options,
             origin=origin,
         )
 
+    @refuse_removed_keywords('structured_output(...).ainvoke()', REMOVED_CALL_SETTINGS)
     async def ainvoke(
         self,
         messages: object,
@@ -124,12 +124,11 @@ class StructuredOutputInvocationBuilder:
         thread_id: str | None = None,
         verbose: bool = False,
         reasoning: str | None = None,
-        metadata: Mapping[str, object] | None = None,
         memory_config: object | None = None,
         allow_private_in_system_tools: bool | None = None,
         model: str | ModelConfig | None = None,
         system_tools_config: SystemToolsConfig | Mapping[str, object] | None = None,
-        orchestration_config: SessionOrchestrationConfig | Mapping[str, object] | None = None,
+        max_cycles: int | None = None,
         stream_response: bool = False,
         options: RunOptions | None = None,
         origin: str | None = None,
@@ -147,12 +146,11 @@ class StructuredOutputInvocationBuilder:
             thread_id=thread_id,
             verbose=verbose,
             reasoning=reasoning,
-            metadata=metadata,
             memory_config=memory_config,
             allow_private_in_system_tools=allow_private_in_system_tools,
             model=model,
             system_tools_config=system_tools_config,
-            orchestration_config=orchestration_config,
+            max_cycles=max_cycles,
             stream_response=stream_response,
             options=options,
             origin=origin,

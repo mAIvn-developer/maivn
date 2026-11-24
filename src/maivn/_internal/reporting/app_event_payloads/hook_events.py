@@ -30,7 +30,8 @@ def build_hook_fired_payload(
     Args:
         name: Display name of the hook (typically ``hook_callable.__name__``).
         stage: ``"before"`` or ``"after"``.
-        status: ``"completed"`` or ``"failed"``.
+        status: ``"completed"``, ``"failed"``, or ``"blocked"`` (a before
+            hook refused the tool call).
         target_type: ``"tool"`` / ``"agent"`` / ``"swarm"`` — which on-screen
             card the firing should attach to.
         target_id: Per-invocation event ID for tool targets; agent ID or
