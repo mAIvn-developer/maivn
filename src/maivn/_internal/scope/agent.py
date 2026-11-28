@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, cast, overload
 
 from maivn._internal.api.async_stream import run_blocking
 from maivn._internal.claiming import RunReport
@@ -109,6 +109,7 @@ from maivn._internal.thread import BoundThread
 if TYPE_CHECKING:
     from collections.abc import (
         AsyncGenerator,
+        Awaitable,
         Callable,
         Generator,
         Iterable,
@@ -123,9 +124,10 @@ if TYPE_CHECKING:
 
     from maivn._internal.claiming import ClaimedWork, ClaimListener, WorkRunner
     from maivn._internal.compat.mcp import MCPServer
-    from maivn._internal.compat.privacy import PrivateData
+    from maivn._internal.compat.privacy import PrivateData, RedactionPreviewResponse
     from maivn._internal.decisions.flow import DecisionInvocationBuilder
     from maivn._internal.decisions.flow_models import DecisionQuestion
+    from maivn._internal.decisions.gates import DecisionRequirement
     from maivn._internal.decisions.runtime import DecisionClient
     from maivn._internal.models import (
         ApprovalDecision,
@@ -236,7 +238,7 @@ class Agent:
         client: DecisionClient,
         questions: Mapping[str, DecisionQuestion],
         at: Literal['before', 'after'] = 'before',
-        require: Mapping[str, str] | None = None,
+        require: DecisionRequirement | None = None,
         max_concurrency: int = 4,
         native_batch: bool = False,
     ) -> DecisionInvocationBuilder:
@@ -314,7 +316,7 @@ class Agent:
             force_final_tool=resolved_force_final_tool,
         )
         resolved_options = plan.options
-        resolved_messages = self._with_system_prompt(messages)
+        resolved_messages = self._with_system_prompt(messages, turn_scoped=True)
         hooks = scope_execution_hooks(self)
         if stream_response or verbose:
             events = stream_with_scope_hooks(
@@ -335,7 +337,7 @@ class Agent:
                 response_from_stream_events(events),
                 resolved_options.thread_id,
             )
-            return coerce_structured_response(response, structured_output)
+            return coerce_structured_response(response, structured_output, final_tools=plan.tools)
         response = invoke_with_scope_hooks(
             lambda: self._client.invoke(
                 resolved_messages,
@@ -348,7 +350,7 @@ class Agent:
             scope=self,
             messages=resolved_messages,
         )
-        return coerce_structured_response(response, structured_output)
+        return coerce_structured_response(response, structured_output, final_tools=plan.tools)
 
     def allow_followup_questions(
         self,
@@ -423,7 +425,7 @@ class Agent:
             force_final_tool=resolved_force_final_tool,
         )
         resolved_options = plan.options
-        resolved_messages = self._with_system_prompt(messages)
+        resolved_messages = self._with_system_prompt(messages, turn_scoped=True)
         hooks = scope_execution_hooks(self)
         if stream_response or verbose:
             reporter = create_reporter() if verbose else None
@@ -446,7 +448,7 @@ class Agent:
                 response_from_stream_events(events),
                 resolved_options.thread_id,
             )
-            return coerce_structured_response(response, structured_output)
+            return coerce_structured_response(response, structured_output, final_tools=plan.tools)
         response = await async_invoke_with_scope_hooks(
             lambda: self._client.ainvoke(
                 resolved_messages,
@@ -459,7 +461,7 @@ class Agent:
             scope=self,
             messages=resolved_messages,
         )
-        return coerce_structured_response(response, structured_output)
+        return coerce_structured_response(response, structured_output, final_tools=plan.tools)
 
     @refuse_removed_keywords('Agent.stream()', REMOVED_CALL_SETTINGS)
     def stream(
@@ -512,7 +514,7 @@ class Agent:
             tools=select_targeted_tools(self.compile_tools(), targeted_tools),
             force_final_tool=resolved_force_final_tool,
         )
-        resolved_messages = self._with_system_prompt(messages)
+        resolved_messages = self._with_system_prompt(messages, turn_scoped=True)
         events = stream_with_scope_hooks(
             self._client.stream(
                 resolved_messages,
@@ -580,7 +582,7 @@ class Agent:
             tools=select_targeted_tools(self.compile_tools(), targeted_tools),
             force_final_tool=resolved_force_final_tool,
         )
-        resolved_messages = self._with_system_prompt(messages)
+        resolved_messages = self._with_system_prompt(messages, turn_scoped=True)
         events = ainvoke_with_scope_hooks(
             lambda: self._client.astream(
                 resolved_messages,
@@ -600,6 +602,28 @@ class Agent:
         finally:
             await events.aclose()
 
+    def preview_redaction(
+        self, prompt: SdkMessagesInput, **preview_options: object
+    ) -> RedactionPreviewResponse:
+        """Preview the shielded copy this agent would send, system prompt included.
+
+        Prepends ``system_prompt`` exactly as :meth:`invoke` does, so
+        ``preview.approved_messages()`` can be passed straight back to
+        :meth:`invoke` with ``RunOptions(redaction_preview_id=...)``. Keyword
+        options are those of :meth:`Client.preview_redaction`.
+        """
+        return run_blocking(lambda: self.apreview_redaction(prompt, **preview_options))
+
+    async def apreview_redaction(
+        self, prompt: SdkMessagesInput, **preview_options: object
+    ) -> RedactionPreviewResponse:
+        """Asynchronously preview the shielded copy, system prompt included."""
+        messages = messages_with_system_prompt(prompt, self.system_prompt)
+        preview = cast(
+            'Callable[..., Awaitable[RedactionPreviewResponse]]', self._client.apreview_redaction
+        )
+        return await preview(messages, **preview_options)
+
     def structured_output(self, model: type[BaseModel]) -> StructuredOutputInvocationBuilder:
         """Return a bound invocable that validates the final response as ``model``."""
         return StructuredOutputInvocationBuilder(self, model)
@@ -610,7 +634,7 @@ class Agent:
         include: Iterable[str] | str | None = None,
         exclude: Iterable[str] | str | None = None,
         on_event: Callable[[dict[str, object]], None] | None = None,
-        auto_verbose: bool = True,
+        auto_verbose: bool = False,
     ) -> EventInvocationBuilder:
         """Return a bound event-stream invocation wrapper."""
         return EventInvocationBuilder(
@@ -621,29 +645,86 @@ class Agent:
             auto_verbose=auto_verbose,
         )
 
+    @overload
     def batch(
         self,
         inputs: Iterable[SdkMessagesInput],
         *,
         max_concurrency: int | None = None,
+        return_exceptions: Literal[False] = False,
         **invoke_kwargs: object,
-    ) -> list[InvokeResponse]:
-        """Invoke this agent for multiple inputs concurrently."""
-        return run_batch(self, inputs, max_concurrency=max_concurrency, invoke_kwargs=invoke_kwargs)
+    ) -> list[InvokeResponse]: ...
+
+    @overload
+    def batch(
+        self,
+        inputs: Iterable[SdkMessagesInput],
+        *,
+        max_concurrency: int | None = None,
+        return_exceptions: Literal[True],
+        **invoke_kwargs: object,
+    ) -> list[InvokeResponse | BaseException]: ...
+
+    def batch(
+        self,
+        inputs: Iterable[SdkMessagesInput],
+        *,
+        max_concurrency: int | None = None,
+        return_exceptions: bool = False,
+        **invoke_kwargs: object,
+    ) -> list[InvokeResponse] | list[InvokeResponse | BaseException]:
+        """Invoke this agent for multiple inputs concurrently.
+
+        ``max_concurrency=None`` uses ``DEFAULT_BATCH_CONCURRENCY`` (shared with
+        :meth:`abatch`). With ``return_exceptions=True`` a failing input yields
+        its exception in place and the other inputs still return.
+        """
+        return run_batch(
+            self,
+            inputs,
+            max_concurrency=max_concurrency,
+            invoke_kwargs=invoke_kwargs,
+            return_exceptions=return_exceptions,
+        )
+
+    @overload
+    async def abatch(
+        self,
+        inputs: Iterable[SdkMessagesInput],
+        *,
+        max_concurrency: int | None = None,
+        return_exceptions: Literal[False] = False,
+        **invoke_kwargs: object,
+    ) -> list[InvokeResponse]: ...
+
+    @overload
+    async def abatch(
+        self,
+        inputs: Iterable[SdkMessagesInput],
+        *,
+        max_concurrency: int | None = None,
+        return_exceptions: Literal[True],
+        **invoke_kwargs: object,
+    ) -> list[InvokeResponse | BaseException]: ...
 
     async def abatch(
         self,
         inputs: Iterable[SdkMessagesInput],
         *,
         max_concurrency: int | None = None,
+        return_exceptions: bool = False,
         **invoke_kwargs: object,
-    ) -> list[InvokeResponse]:
-        """Asynchronously invoke this agent for multiple inputs concurrently."""
+    ) -> list[InvokeResponse] | list[InvokeResponse | BaseException]:
+        """Asynchronously invoke this agent for multiple inputs concurrently.
+
+        Same concurrency default and ``return_exceptions`` semantics as :meth:`batch`.
+        """
         return await run_abatch(
             self,
             inputs,
             max_concurrency=max_concurrency,
             invoke_kwargs=invoke_kwargs,
+            return_exceptions=return_exceptions,
         )
 
     def start_thread(
@@ -1260,6 +1341,7 @@ class Agent:
             resolve_memory=self.resolve_memory_config,
             timeout=self.timeout,
             max_cycles=self.max_cycles,
+            display_name=self.name,
         )
 
     @property
@@ -1290,8 +1372,10 @@ class Agent:
             scope_binding_type='agent',
         )
 
-    def _with_system_prompt(self, messages: SdkMessagesInput) -> list[Message]:
-        return messages_with_system_prompt(messages, self.system_prompt)
+    def _with_system_prompt(
+        self, messages: SdkMessagesInput, *, turn_scoped: bool = False
+    ) -> list[Message]:
+        return messages_with_system_prompt(messages, self.system_prompt, turn_scoped=turn_scoped)
 
 
 # A dataclass's __init__ is generated, so the removed-setting check wraps it here.

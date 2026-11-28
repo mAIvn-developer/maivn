@@ -875,7 +875,11 @@ def test_assignment_and_enrichment_forward_to_the_bridge() -> None:
         (
             'func',
             ['executing', 'completed'],
-            [('tool_event', 'executing'), ('tool_event', 'completed')],
+            [
+                ('tool_event', 'executing'),
+                ('tool_event', 'completed'),
+                ('system_tool_complete', None),
+            ],
         ),
         ('model', ['executing', 'completed'], [('tool_event', 'completed')]),
         ('model', ['failed'], [('tool_event', 'failed')]),
@@ -1095,3 +1099,25 @@ def test_explicit_child_assignment_marker_survives_supported_forwarding(target: 
         asyncio.run(forward_normalized_event(event, reporter=reporter))
         kwargs = recorder.calls[-1][2]
         assert kwargs.get('is_subagent') is (True if target == 'modern' else None)
+
+
+def test_a_function_tool_result_still_reaches_the_frontend_result_channel() -> None:
+    """Frontends read tool results from ``system_tool_complete``; a typed func keeps it."""
+    events = _bridge(_tool('executing'), _tool('completed', result={'id': 'r-1'}))
+
+    results = [data for kind, data in events if kind == 'system_tool_complete']
+
+    assert [_pick(data, 'tool_id', 'result') for data in results] == [
+        {'tool_id': 't1', 'result': {'id': 'r-1'}}
+    ]
+    assert [data['status'] for kind, data in events if kind == 'tool_event'] == [
+        'executing',
+        'completed',
+    ]
+
+
+def test_a_function_tool_completion_without_a_result_adds_no_result_event() -> None:
+    """Only a completion that carries a result feeds the frontend result channel."""
+    events = _bridge(_tool('executing'), _tool('completed'))
+
+    assert [kind for kind, _ in events if kind == 'system_tool_complete'] == []

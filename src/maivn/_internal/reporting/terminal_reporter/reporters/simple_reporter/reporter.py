@@ -44,6 +44,17 @@ _INCOMPLETE_PRIVATE_TOKEN = re.compile(r'\{(?:_(?:\{[^{}]*(?:\}_?)?)?)?$')
 GUTTER_WIDTH = 12
 """Width of the right-aligned verb column every event line shares."""
 
+_MEMBER_TERMINAL_EVENTS = frozenset(
+    {'final', 'error', 'assignment_completed', 'session.completed', 'cancelled'}
+)
+"""Events that end a delegated member's run and flush its buffered text."""
+
+_MEMBER_FALLBACK_LABEL = 'Sub-agent'
+_BLOCKED_BY_HOOK_CODE = 'tool_blocked_by_hook'
+_BLOCKED_MESSAGE_PREFIX = 'Tool call blocked by a before_execute hook: '
+_TIER_DIRECTIVES = frozenset({'fast', 'balanced', 'max', 'ultra'})
+"""Model directives that name a tier; ``auto`` and ``force`` defer to ``model``."""
+
 
 def _emit(text: str = '', *, end: str = '\n', flush: bool = False) -> None:
     """Write text through the console encoding, replacing what it cannot represent.
@@ -102,6 +113,13 @@ class SimpleReporter(BaseReporter):
         self._printed_text_by_assistant: dict[str, str] = {}
         self._system_tool_text_by_event: dict[str, str] = {}
         self._tool_count = 0
+        self._blocked_count = 0
+        # Delegated members (swarm agents, sub-agents) stream in parallel. Their
+        # text is line-buffered per member and printed as whole labelled lines so
+        # concurrent streams cannot interleave into fragments.
+        self._member_labels: dict[str, str] = {}
+        self._member_text: dict[tuple[str, str], str] = {}
+        self._member_pending: dict[tuple[str, str], str] = {}
         self._start_time: float | None = None
         self._terminal_time: float | None = None
         self._benchmark_start_times: dict[tuple[str, str], float] = {}
@@ -129,14 +147,7 @@ class SimpleReporter(BaseReporter):
         if event.event_type in _BENCHMARK_TERMINAL_EVENTS:
             self._terminal_time = event_time
         payload = event.payload
-        if event.name == 'update':
-            self._report_update(payload)
-        elif event.name == 'system_tool_chunk':
-            self._report_system_tool_chunk(event, payload)
-        else:
-            line = self._event_line_for(event.name, payload)
-            if line is not None:
-                self._render_event_line(line)
+        self._render_event(event, payload)
         if event.event_type in _BENCHMARK_TERMINAL_EVENTS:
             start_time = (
                 self._benchmark_start_times.get(benchmark_identity[:2])
@@ -149,6 +160,29 @@ class SimpleReporter(BaseReporter):
                 start_time=start_time,
                 end_time=event_time,
             )
+
+    def _render_event(self, event: StreamEvent, payload: dict[str, object]) -> None:
+        """Route one event to its renderer, keeping delegated members' text apart."""
+        member = _member_session(event.data)
+        if member is not None:
+            self._remember_member_label(member, payload)
+        if event.name == 'update':
+            if member is None:
+                self._report_update(payload)
+            else:
+                self._report_member_update(member, payload)
+        elif event.name == 'system_tool_chunk':
+            cycle_line = _cycle_line(payload)
+            if cycle_line is not None:
+                self._render_event_line(cycle_line)
+            else:
+                self._report_system_tool_chunk(event, payload)
+        else:
+            line = self._event_line_for(event.name, payload)
+            if line is not None:
+                self._render_event_line(line)
+        if member is not None and event.event_type in _MEMBER_TERMINAL_EVENTS:
+            self._flush_member_lines(member)
 
     def _event_line_for(  # noqa: PLR0911 - one return per event family reads clearest.
         self, name: str, payload: dict[str, object]
@@ -227,6 +261,16 @@ class SimpleReporter(BaseReporter):
         outcome = payload.get('outcome')
         typed_outcome = cast('dict[str, object]', outcome) if isinstance(outcome, dict) else None
         duration = _format_duration(typed_outcome, started_at=started_at)
+        if failed and _blocked_by_hook(typed_outcome):
+            # A before_execute hook refused the call: the tool never ran, so it
+            # leaves the executed count and is reported as blocked instead.
+            if started_at is not None:
+                self._tool_count = max(self._tool_count - 1, 0)
+            self._blocked_count += 1
+            reason = _failure_message(payload)
+            reason = reason.removeprefix(_BLOCKED_MESSAGE_PREFIX) if reason else None
+            text = f'{tool_name}: {safe_error_message(reason)}' if reason else tool_name
+            return EventLine(verb='Blocked', text=text, tone='error', detail=duration)
         if failed:
             message = _failure_message(payload)
             text = f'{tool_name}: {safe_error_message(message)}' if message else tool_name
@@ -290,10 +334,9 @@ class SimpleReporter(BaseReporter):
         """Print a terminal response unless its exact text already streamed."""
         if not self.enabled:
             return
-        if any(text == response for text in self._streamed_text_by_assistant.values()):
-            stream_id = next(
-                key for key, text in self._streamed_text_by_assistant.items() if text == response
-            )
+        self._flush_member_lines()
+        stream_id = self._streamed_answer_id(response)
+        if stream_id is not None:
             printed = self._printed_text_by_assistant.get(stream_id, '')
             if response.startswith(printed):
                 self._render_stream_text(response[len(printed) :])
@@ -305,6 +348,28 @@ class SimpleReporter(BaseReporter):
             _emit(f'\n{_BORDER}\nFINAL RESPONSE\n{_BORDER}\n{rendered}\n{_BORDER}')
         self._streamed_text_by_assistant.clear()
         self._printed_text_by_assistant.clear()
+
+    def _streamed_answer_id(self, response: str) -> str | None:
+        """Return the stream that already printed ``response``, if any.
+
+        Surrounding whitespace is ignored: a streamed answer that ended with a
+        newline is still the same answer, and printing it again as a block
+        showed the final answer twice.
+        """
+        for key, text in self._streamed_text_by_assistant.items():
+            if text == response:
+                return key
+        stripped = response.strip()
+        if not stripped:
+            return None
+        return next(
+            (
+                key
+                for key, text in self._streamed_text_by_assistant.items()
+                if text.strip() == stripped
+            ),
+            None,
+        )
 
     def report_system_tool_progress(
         self,
@@ -352,9 +417,12 @@ class SimpleReporter(BaseReporter):
         """Print the stable tool, duration, and token telemetry block."""
         if not self.enabled:
             return
+        self._flush_member_lines()
         self._break_stream()
         _emit(f'\n{_BORDER}\nEXECUTION SUMMARY\n{_BORDER}')
         _emit(f'Tools Executed: {self._tool_count}')
+        if self._blocked_count:
+            _emit(f'Tools Blocked: {self._blocked_count}')
         _emit(f'Total Time: {_format_total_time(self._elapsed_seconds())}')
         token_lines = token_usage_lines(token_usage)
         if token_lines:
@@ -472,6 +540,51 @@ class SimpleReporter(BaseReporter):
         delta = content.removeprefix(previous)
         self.report_response_chunk(delta, assistant_id=assistant_id, full_text=content)
 
+    def _remember_member_label(self, member: str, payload: dict[str, object]) -> None:
+        """Learn a delegated member's display name from the first event naming it."""
+        if member in self._member_labels:
+            return
+        agent_name = _string(payload.get('agent_name'))
+        run_config = payload.get('run_config')
+        agent_id = (
+            _string(cast('dict[str, object]', run_config).get('agent_id'))
+            if isinstance(run_config, dict)
+            else None
+        )
+        if agent_name is not None:
+            self._member_labels[member] = agent_name
+        elif agent_id is not None:
+            self._member_labels[member] = _display_name(agent_id)
+
+    def _report_member_update(self, member: str, payload: dict[str, object]) -> None:
+        """Buffer a member's cumulative text and print each completed line once."""
+        content = _string(payload.get('streaming_content'))
+        if content is None:
+            return
+        key = (member, _string(payload.get('assistant_id')) or 'assistant')
+        previous = self._member_text.get(key, '')
+        delta = content.removeprefix(previous)
+        self._member_text[key] = content
+        if not delta:
+            return
+        *complete, rest = (self._member_pending.get(key, '') + delta).split('\n')
+        self._member_pending[key] = rest
+        for line in complete:
+            self._render_member_line(member, line)
+
+    def _flush_member_lines(self, member: str | None = None) -> None:
+        """Print buffered unterminated member text: one member's, or every member's."""
+        for key in [key for key in self._member_pending if member is None or key[0] == member]:
+            self._render_member_line(key[0], self._member_pending.pop(key))
+
+    def _render_member_line(self, member: str, line: str) -> None:
+        """Print one whole line of a member's text, prefixed with its label."""
+        if not line.strip():
+            return
+        self._break_stream()
+        label = self._member_labels.get(member, _MEMBER_FALLBACK_LABEL)
+        self._render_stream_text(f'[{label}] {line}\n')
+
     def _report_system_tool_chunk(self, event: StreamEvent, payload: dict[str, object]) -> None:
         """Forward any text-bearing v2 system-tool chunk to the v1 progress renderer."""
         text = _string(payload.get('text'))
@@ -541,11 +654,34 @@ def _assignment_line(payload: dict[str, object]) -> EventLine:
     if isinstance(message_count, int) and not isinstance(message_count, bool):
         noun = 'message' if message_count == 1 else 'messages'
         parts.append(f'{message_count} {noun}')
+    # ``model`` reads ``auto`` whenever a tier was requested; the tier itself
+    # rides in the run config. The resolved model follows on the Model line.
+    run_config = payload.get('run_config')
+    directive = (
+        _string(cast('dict[str, object]', run_config).get('model_directive'))
+        if isinstance(run_config, dict)
+        else None
+    )
     model = _string(payload.get('model'))
-    if model:
+    if directive in _TIER_DIRECTIVES:
+        parts.append(f'tier {directive}')
+    elif model:
         parts.append(f'model {model}')
     detail = f'({", ".join(parts)})' if parts else ''
     return EventLine(verb='Session', text=text, tone='dim', detail=detail)
+
+
+def _cycle_line(payload: dict[str, object]) -> EventLine | None:
+    """Describe the server's per-turn cycle boundary (``max_cycles`` runs)."""
+    if _string(payload.get('stage')) != 'cycle':
+        return None
+    cycle = payload.get('cycle')
+    if not isinstance(cycle, int) or isinstance(cycle, bool):
+        return EventLine(verb='Cycle', text='started', tone='active')
+    max_cycles = payload.get('max_cycles')
+    if isinstance(max_cycles, int) and not isinstance(max_cycles, bool):
+        return EventLine(verb='Cycle', text=f'{cycle}/{max_cycles}', tone='active')
+    return EventLine(verb='Cycle', text=str(cycle), tone='active')
 
 
 def _hook_line(payload: dict[str, object]) -> EventLine | None:
@@ -615,6 +751,32 @@ def _failure_message(payload: dict[str, object]) -> str | None:
             if message:
                 return message
     return _string(payload.get('error')) or _string(payload.get('message'))
+
+
+def _blocked_by_hook(outcome: dict[str, object] | None) -> bool:
+    """Return whether a tool-error outcome is a before_execute hook refusal."""
+    if outcome is None:
+        return False
+    error = outcome.get('error')
+    if not isinstance(error, dict):
+        return False
+    typed_error = cast('dict[str, object]', error)
+    return _BLOCKED_BY_HOOK_CODE in {typed_error.get('code'), typed_error.get('error_code')}
+
+
+def _member_session(data: dict[str, object]) -> str | None:
+    """Return the delegated member session that emitted an event, or None for the run's own."""
+    if _string(data.get('parent_session_id')) is None:
+        return None
+    return _string(data.get('session_id')) or _MEMBER_FALLBACK_LABEL
+
+
+def _display_name(agent_id: str) -> str:
+    """``equity_analyst`` reads as "Equity analyst"; authored names stay as written."""
+    if ' ' in agent_id or not any(separator in agent_id for separator in '_-'):
+        return agent_id
+    words = ' '.join(agent_id.replace('-', ' ').replace('_', ' ').split())
+    return (words[:1].upper() + words[1:]) or agent_id
 
 
 def _tool_key(payload: dict[str, object]) -> str:

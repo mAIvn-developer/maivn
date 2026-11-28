@@ -22,6 +22,7 @@ from maivn._internal.decisions.flow_models import (
     DecisionQuestion,
     DecisionStreamEvent,
 )
+from maivn._internal.decisions.gates import DecisionGate, all_of, any_of, match
 from maivn._internal.decisions.matching import (
     DecisionCandidateMatcher,
     DecisionMatchCandidate,
@@ -61,6 +62,7 @@ __all__ = [
     'DecisionConfig',
     'DecisionContext',
     'DecisionFunction',
+    'DecisionGate',
     'DecisionImage',
     'DecisionInvocationBuilder',
     'DecisionInvocationResult',
@@ -80,9 +82,12 @@ __all__ = [
     'TokenCategoryUsage',
     'TokenUsageByCategory',
     'TokenUsageCategory',
+    'all_of',
+    'any_of',
     'candidate_match_questions',
     'decision_flow',
     'decision_run',
     'depends_on_decision',
+    'match',
     'summarize_decision_usage',
 ]

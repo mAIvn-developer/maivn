@@ -41,8 +41,17 @@ if TYPE_CHECKING:
 def messages_with_system_prompt(
     messages: SdkMessagesInput,
     system_prompt: str | SystemMessage | None,
+    *,
+    turn_scoped: bool = False,
 ) -> list[Message]:
-    """Prepend a system prompt when the message list does not already include one."""
+    """Prepend a system prompt when the message list does not already include one.
+
+    ``turn_scoped`` marks the prepended prompt ``system_prompt_scope='turn'``: the
+    platform gives it to the model and keeps it in the run's checkpoint, but leaves
+    it out of the thread's stored history. Invoke paths resend the prompt every
+    turn, so marking it stops one copy per turn piling up in the thread. A scope
+    prompt that already names its own ``system_prompt_scope`` is left as given.
+    """
     normalized = to_contract_messages(messages)
     if system_prompt is None:
         return list(normalized)
@@ -54,7 +63,15 @@ def messages_with_system_prompt(
         if isinstance(system_prompt, SystemMessage)
         else SystemMessage(content=system_prompt)
     )
+    metadata = system_message.metadata or {}
+    if turn_scoped and _SYSTEM_PROMPT_SCOPE not in metadata:
+        system_message = system_message.model_copy(
+            update={'metadata': {**metadata, _SYSTEM_PROMPT_SCOPE: 'turn'}}
+        )
     return [system_message.to_contract(), *normalized]
+
+
+_SYSTEM_PROMPT_SCOPE = 'system_prompt_scope'
 
 
 _MODEL_FIELDS = frozenset({'model', 'model_directive'})
@@ -110,6 +127,7 @@ def scope_options(
     max_cycles: int | None = None,
     default_max_cycles: int | None = None,
     origin: str | None = None,
+    display_name: str | None = None,
 ) -> RunOptions:
     """Resolve one scope invocation's run options from scope state and call overrides."""
     resolved = _model_options(options, scope_model)
@@ -121,6 +139,10 @@ def scope_options(
     # is scoped to the project alone and can never retrieve its own bound resources.
     binding_field = 'agent_id' if scope_binding_type == 'agent' else 'swarm_id'
     updates[binding_field] = scope_name
+    # Traces label the run by the agent's name. It travels only when a developer-set id
+    # differs from it; otherwise the scope id already is the name.
+    if display_name and display_name != scope_name and resolved.agent_name is None:
+        updates['agent_name'] = display_name
     # Plain pass-through overrides: present means set, absent means inherit. One
     # loop rather than a branch each, so adding the next one does not push this
     # function over the complexity ceiling again.

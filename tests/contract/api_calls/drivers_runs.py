@@ -557,6 +557,11 @@ async def run_bound_thread(api: FakeApi) -> None:
     api.answer('GET', '/v1/sessions/ses_1/events', Reply.sse(_final('ses_1')))
     api.answer('GET', '/v1/threads/thr_1/events', Reply.sse(_final('ses_1')))
     api.answer('GET', '/v1/threads/thr_1', Reply(json=THREAD_STATE))
+    api.answer(
+        'POST',
+        '/v1/threads/thr_1/time-travel',
+        Reply(status=HTTPStatus.ACCEPTED, json=ACCEPTED_JSON),
+    )
     client = api.client(private_data_store=InMemoryPrivateDataStore(), auto_detect_timezone=False)
 
     fresh = client.thread('thr_1', options=RunOptions(thread_id='thr_1', resume_from_position=1))
@@ -569,6 +574,11 @@ async def run_bound_thread(api: FakeApi) -> None:
     async for _event_item in bound.astream('Continue the report.', options=_options()):
         pass
     async for _event_item in bound.aevents():
+        pass
+    await bound.atime_travel('chk_1', 'Try the other plan.', options=_options())
+    async for _event_item in bound.atime_travel_stream(
+        'chk_1', 'Try the other plan.', branch_from_message_id='msg_0', options=_options()
+    ):
         pass
 
 

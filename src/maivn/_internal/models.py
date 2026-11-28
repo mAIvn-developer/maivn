@@ -74,6 +74,14 @@ class RunOptions(BaseModel):
     user_id: StrictStr = Field(default='sdk-user', min_length=1)
     project_id: StrictStr | None = Field(default=None, min_length=1)
     agent_id: StrictStr | None = Field(default=None, min_length=1)
+    agent_name: StrictStr | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            'Display name traces label the run by. An Agent fills it with its own name; '
+            'agent_id stays the scope identity beside it.'
+        ),
+    )
     swarm_id: StrictStr | None = Field(default=None, min_length=1)
     client_timezone: StrictStr | None = Field(default=None, min_length=1)
     sdk_deployment_timezone: StrictStr | None = Field(default=None, min_length=1)
@@ -472,6 +480,27 @@ def tool_card_id(payload: JsonObject) -> str | None:
         if isinstance(candidate, str) and candidate.strip():
             return candidate.strip()
     return None
+
+
+LOCAL_OUTCOME_EVENT_ID_SUFFIX = ':local'
+"""Suffix the local tool pump puts on the event id of its own outcome projection."""
+
+
+def is_local_tool_outcome(event: object) -> bool:
+    """Return whether ``event`` is the SDK's local projection of a tool outcome.
+
+    The local tool pump emits ``system_tool_complete`` / ``system_tool_error`` as
+    soon as a local tool returns, before the server echoes its own authoritative
+    outcome for the same call. Consumers that must report each call once use this
+    to tell the two apart.
+    """
+    if getattr(event, 'event_type', None) not in {'system_tool_complete', 'system_tool_error'}:
+        return False
+    data = getattr(event, 'data', None)
+    if not isinstance(data, dict):
+        return False
+    event_id = cast('dict[str, object]', data).get('event_id')
+    return isinstance(event_id, str) and event_id.endswith(LOCAL_OUTCOME_EVENT_ID_SUFFIX)
 
 
 def _string_or_none(value: object) -> str | None:

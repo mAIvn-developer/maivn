@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Literal, TypeAlias, cast
+from typing import TYPE_CHECKING, Literal, TypeAlias, cast, get_type_hints
 
 from maivn_contracts.messages import Message
 from pydantic import BaseModel, ValidationError
@@ -15,7 +16,7 @@ from maivn._internal.api.async_stream import close_async_iterator
 from maivn._internal.error_diagnostics import attach_error_diagnostics
 from maivn._internal.errors import DurableBoundaryRefusedError, MaivnSDKError
 from maivn._internal.event_message import message_from_event
-from maivn._internal.models import InvokeResponse, JsonObject, StreamEvent
+from maivn._internal.models import InvokeResponse, JsonObject, StreamEvent, ToolMetadata
 from maivn._internal.private_placeholders import project_private_restorations
 from maivn._internal.removed_settings import REMOVED_CALL_SETTINGS, refuse_removed_keywords
 
@@ -26,6 +27,7 @@ if TYPE_CHECKING:
     )
     from maivn._internal.decisions.flow import DecisionInvocationBuilder
     from maivn._internal.decisions.flow_models import DecisionQuestion
+    from maivn._internal.decisions.gates import DecisionRequirement
     from maivn._internal.decisions.runtime import DecisionClient
     from maivn._internal.models import RunOptions
 
@@ -34,6 +36,10 @@ EventPayloadSink: TypeAlias = Callable[[dict[str, object]], None]
 # The API's name for a run ended by the durable privacy boundary. Matched on
 # so the SDK can raise a TYPE for it; message text is not a classification surface.
 _DURABLE_BOUNDARY_REFUSED_CODE = 'durable_event_refused'
+
+# Shared default bound for ``batch()`` and ``abatch()`` when ``max_concurrency``
+# is None: the ThreadPoolExecutor default, capped at the input count per call.
+DEFAULT_BATCH_CONCURRENCY = min(32, (os.cpu_count() or 1) + 4)
 
 
 class StructuredOutputInvocationBuilder:
@@ -51,7 +57,7 @@ class StructuredOutputInvocationBuilder:
         client: DecisionClient,
         questions: Mapping[str, DecisionQuestion],
         at: Literal['before', 'after'] = 'before',
-        require: Mapping[str, str] | None = None,
+        require: DecisionRequirement | None = None,
         max_concurrency: int = 4,
         native_batch: bool = False,
     ) -> DecisionInvocationBuilder:
@@ -189,7 +195,7 @@ class EventInvocationBuilder:
         include: Iterable[str] | str | None = None,
         exclude: Iterable[str] | str | None = None,
         on_event: EventPayloadSink | None = None,
-        auto_verbose: bool = True,
+        auto_verbose: bool = False,
     ) -> None:
         """Create an event-routing invocation builder bound to one scope."""
         self._scope = scope
@@ -205,7 +211,7 @@ class EventInvocationBuilder:
         client: DecisionClient,
         questions: Mapping[str, DecisionQuestion],
         at: Literal['before', 'after'] = 'before',
-        require: Mapping[str, str] | None = None,
+        require: DecisionRequirement | None = None,
         max_concurrency: int = 4,
         native_batch: bool = False,
     ) -> DecisionInvocationBuilder:
@@ -294,13 +300,74 @@ class EventInvocationBuilder:
         return self._exclude is None or not categories.intersection(self._exclude)
 
 
+def final_tool_result_model(tools: Iterable[object]) -> type[BaseModel] | None:
+    """Return the one Pydantic model the final tool(s) in ``tools`` produce, if unambiguous.
+
+    A final tool registered from a ``BaseModel`` class contributes that class; a
+    final tool function contributes its ``BaseModel`` return annotation. When the
+    tools name no model, or more than one distinct model, return None so the
+    caller does not guess.
+    """
+    models: set[type[BaseModel]] = set()
+    for tool in tools:
+        if not isinstance(tool, ToolMetadata) or not tool.final_tool:
+            continue
+        model = _tool_result_model(tool.target)
+        if model is not None:
+            models.add(model)
+    return next(iter(models)) if len(models) == 1 else None
+
+
+def _tool_result_model(target: object) -> type[BaseModel] | None:
+    if isinstance(target, type) and issubclass(target, BaseModel):
+        return target
+    try:
+        hints: dict[str, object] = get_type_hints(cast('object', target))
+    except Exception:  # noqa: BLE001 - unresolvable annotations simply mean "no model".
+        return None
+    annotation = hints.get('return')
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return annotation
+    return None
+
+
+def coerce_final_tool_result(
+    response: InvokeResponse,
+    tools: Iterable[object],
+) -> InvokeResponse:
+    """Return ``response`` with a mapping ``result`` validated as the final tool's model.
+
+    Applies only when the final tool's model is unambiguous and the result is a
+    mapping that validates; otherwise ``response`` is returned unchanged, so a
+    result the SDK cannot type stays the plain JSON value it was before.
+    """
+    # A caller-supplied response type (a decision flow's own agent, a test double)
+    # may have no ``result``; leave anything that is not a mapping result alone.
+    if not isinstance(getattr(response, 'result', None), Mapping):
+        return response
+    model = final_tool_result_model(tools)
+    if model is None:
+        return response
+    try:
+        typed = model.model_validate(cast('Mapping[str, object]', response.result))
+    except ValidationError:
+        return response
+    return response.model_copy(update={'result': typed})
+
+
 def coerce_structured_response(
     response: InvokeResponse,
     model: type[BaseModel] | None,
+    *,
+    final_tools: Iterable[object] = (),
 ) -> InvokeResponse:
-    """Return ``response`` with ``result`` validated as ``model`` when requested."""
+    """Return ``response`` with ``result`` validated as ``model`` when requested.
+
+    Without a ``model``, a mapping result is typed from the final tool in
+    ``final_tools`` when the SDK knows its Pydantic model.
+    """
     if model is None:
-        return response
+        return coerce_final_tool_result(response, final_tools)
     try:
         if response.result is not None:
             structured = model.model_validate(response.result)
@@ -370,15 +437,20 @@ def response_from_stream_events(events: Iterable[StreamEvent]) -> InvokeResponse
     )
 
 
-def resolve_max_concurrency(max_concurrency: int | None, input_count: int) -> int | None:
-    """Validate and cap a v1 ``max_concurrency`` value for batch invocation."""
+def resolve_max_concurrency(max_concurrency: int | None, input_count: int) -> int:
+    """Validate and cap a ``max_concurrency`` value for batch invocation.
+
+    ``None`` resolves to :data:`DEFAULT_BATCH_CONCURRENCY` (the
+    ``ThreadPoolExecutor`` default) so ``batch()`` and ``abatch()`` share one
+    bound. The result never exceeds the input count.
+    """
     if max_concurrency is not None and max_concurrency < 1:
         message = 'max_concurrency must be greater than 0'
         raise ValueError(message)
     if input_count < 1:
         return 0
     if max_concurrency is None:
-        return None
+        max_concurrency = DEFAULT_BATCH_CONCURRENCY
     return min(max_concurrency, input_count)
 
 
@@ -388,8 +460,14 @@ def run_batch(
     *,
     max_concurrency: int | None,
     invoke_kwargs: Mapping[str, object],
-) -> list[InvokeResponse]:
-    """Invoke ``scope`` for each input concurrently, preserving input order."""
+    return_exceptions: bool = False,
+) -> list[InvokeResponse | BaseException]:
+    """Invoke ``scope`` for each input concurrently, preserving input order.
+
+    With ``return_exceptions=True`` a failing item yields its exception in
+    place and the other items still return; otherwise the first failure (in
+    input order) is raised.
+    """
     input_items = list(inputs)
     max_workers = resolve_max_concurrency(max_concurrency, len(input_items))
     if max_workers == 0:
@@ -400,7 +478,13 @@ def run_batch(
             executor.submit(_invoke_batch_item, scope, item, dict(invoke_kwargs))
             for item in input_items
         ]
-        return [future.result() for future in futures]
+        if not return_exceptions:
+            return [future.result() for future in futures]
+        results: list[InvokeResponse | BaseException] = []
+        for future in futures:
+            error = future.exception()
+            results.append(error if error is not None else future.result())
+        return results
 
 
 async def run_abatch(
@@ -409,14 +493,19 @@ async def run_abatch(
     *,
     max_concurrency: int | None,
     invoke_kwargs: Mapping[str, object],
-) -> list[InvokeResponse]:
-    """Asynchronously invoke ``scope`` for each input, preserving input order."""
+    return_exceptions: bool = False,
+) -> list[InvokeResponse | BaseException]:
+    """Asynchronously invoke ``scope`` for each input, preserving input order.
+
+    Uses the same concurrency default and ``return_exceptions`` semantics as
+    :func:`run_batch`.
+    """
     input_items = list(inputs)
     max_workers = resolve_max_concurrency(max_concurrency, len(input_items))
     if max_workers == 0:
         return []
 
-    semaphore = asyncio.Semaphore(max_workers or len(input_items))
+    semaphore = asyncio.Semaphore(max_workers)
 
     async def _invoke_one(input_item: object) -> InvokeResponse:
         async with semaphore:
@@ -426,7 +515,12 @@ async def run_abatch(
             )
             return await ainvoke(input_item, **dict(invoke_kwargs))
 
-    return list(await asyncio.gather(*(_invoke_one(item) for item in input_items)))
+    return list(
+        await asyncio.gather(
+            *(_invoke_one(item) for item in input_items),
+            return_exceptions=return_exceptions,
+        ),
+    )
 
 
 def _invoke_batch_item(
@@ -535,6 +629,11 @@ def _raise_for_terminal_error(
             'This attachment cannot be redacted in the message path and will not be sent '
             'to a model. For video or audio, provide a transcript produced in your private '
             'environment and send it as a text attachment in a redacted message.'
+        )
+    if error_code == 'thread_user_mismatch':
+        refusal_reason = (
+            'thread_user_mismatch: this thread belongs to another user. Continue it with '
+            "the owner's user_id, or start a new thread."
         )
     message = (
         _first_string(payload.get('message'), data.get('message'))
@@ -665,8 +764,10 @@ def _string_list(value: object) -> list[str]:
 
 
 __all__ = [
+    'DEFAULT_BATCH_CONCURRENCY',
     'EventInvocationBuilder',
     'StructuredOutputInvocationBuilder',
+    'coerce_final_tool_result',
     'coerce_structured_response',
     'resolve_max_concurrency',
     'response_from_stream_events',

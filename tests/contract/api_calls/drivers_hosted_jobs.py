@@ -41,6 +41,12 @@ async def run_hosted_jobs(api: FakeApi) -> None:
     )
     await client.jobs.aget(job.session_id)
     await client.jobs.acancel(job.session_id)
+    api.answer(
+        'GET',
+        '/v1/jobs/' + session_id,
+        Reply(json={**reply, 'state': 'completed', 'terminal_reason': 'completed'}),
+    )
+    await client.jobs.async_wait(job.session_id, timeout=5, poll_interval=0.01)
 
 
 DRIVERS = (run_hosted_jobs,)

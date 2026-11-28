@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Literal, TypeAlias
 
 from pydantic import Field
 
+from maivn._internal.decisions.gates import DecisionGate  # noqa: TC001 - pydantic resolves it.
 from maivn._internal.decisions.models import DecisionRequest, DecisionResult
 from maivn._internal.decisions.usage import summarize_decision_usage
 from maivn._internal.models import InvokeResponse, StreamEvent
@@ -41,6 +42,8 @@ class DecisionInvocationResult:
     response: InvokeResponse | None = field(repr=False)
     decisions: Mapping[str, Mapping[str, DecisionResult]]
     skipped_by: str | None = None
+    skipped_gate: DecisionGate | None = field(default=None, repr=False)
+    """The definitely-false part of the ``skipped_by`` stage's gate, or None."""
 
     @property
     def token_usage_by_category(self) -> TokenUsageByCategory:

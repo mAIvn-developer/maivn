@@ -291,7 +291,13 @@ factory must explicitly construct its own request. Context contains the original
 A `require` gate skips invocation only when an accepted **primary** answer differs
 from the required choice. Any fallback preserves normal invocation, even when
 its value differs. After stages annotate the completed response and cannot have
-`require`. `.map_input(mapper)` explicitly changes invocation input after before
+`require`. A mapping value may be a collection, meaning any of those choices
+(`{'severity': {'high', 'critical'}}`), and `require` also takes one expression
+from `match`, `all_of` and `any_of` (nestable). An answer that is not an accepted
+primary answer is unknown, and a stage skips only when its whole gate is definitely
+false: `any_of(match('vip', 'yes'), match('urgent', 'yes'))` still runs when one
+part is false and the other fell back. `DecisionInvocationResult.skipped_gate`
+names the part that was false. `.map_input(mapper)` explicitly changes invocation input after before
 stages; without it, decisions do not change messages.
 
 `invoke` / `ainvoke` return `DecisionInvocationResult`: `status` is `completed` or

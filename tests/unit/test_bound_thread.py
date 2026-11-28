@@ -491,3 +491,130 @@ def _stream_event_response(
         headers={'content-type': 'text/event-stream'},
         content=f'id: {position}\nevent: {event_type}\ndata: {json.dumps(payload)}\n\n',
     )
+
+
+def _time_travel_sse(session_id: str, events: list[dict[str, object]]) -> httpx.Response:
+    """Return a scripted forked-session stream ending in one final answer."""
+    final: dict[str, object] = {
+        'event_id': 'evt-tt-final',
+        'ordinal': 'ord-tt-final',
+        'type': 'final',
+        'session_id': session_id,
+        'root_event_id': 'evt-root',
+        'payload': {
+            'message': {
+                'message_id': 'msg-tt',
+                'role': 'assistant',
+                'content': 'rewound answer',
+                'ts': '2026-09-16T12:00:00Z',
+            },
+            'usage': {'input_tokens': 1, 'output_tokens': 1},
+        },
+        'ts': '2026-09-16T12:00:00Z',
+    }
+    content = ''.join(
+        f'id: {index}\nevent: {event["type"]}\ndata: {json.dumps(event)}\n\n'
+        for index, event in enumerate([*events, final], start=1)
+    )
+    return httpx.Response(
+        HTTPStatus.OK, headers={'content-type': 'text/event-stream'}, content=content
+    )
+
+
+@pytest.mark.parametrize('scope_type', [None, Agent, Swarm])
+@pytest.mark.parametrize('is_async', [False, True])
+def test_bound_thread_time_travel_waits_for_the_forked_run_on_the_same_thread(
+    scope_type: type[Agent | Swarm] | None,
+    *,
+    is_async: bool,
+) -> None:
+    """A handle rewinds its own thread and returns the replacement path's response."""
+    bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == '/v1/threads/thr-tt/time-travel':
+            bodies.append(cast('dict[str, object]', json.loads(request.content)))
+            return httpx.Response(
+                HTTPStatus.ACCEPTED,
+                json={'thread_id': 'thr-tt', 'session_id': 'ses-tt', 'stream_position': 0},
+            )
+        assert request.url.path == '/v1/sessions/ses-tt/events'
+        return _time_travel_sse('ses-tt', [])
+
+    client = Client(
+        config=ClientConfig(api_key='test-key', base_url=AnyUrl('http://testserver')),
+        transport=httpx.MockTransport(handler),
+    )
+    owner = client if scope_type is None else scope_type(name='tt-owner', client=client)
+    thread = owner.thread('thr-tt')
+
+    if is_async:
+        response = asyncio.run(
+            thread.atime_travel('ses-checkpoint', 'try again', branch_from_message_id='msg-a1')
+        )
+    else:
+        response = thread.time_travel(
+            'ses-checkpoint', 'try again', branch_from_message_id='msg-a1'
+        )
+
+    assert response.final_message.content == 'rewound answer'
+    assert response.thread_id == 'thr-tt'
+    (body,) = bodies
+    assert body['checkpoint_id'] == 'ses-checkpoint'
+    assert body['branch_from_message_id'] == 'msg-a1'
+    assert cast('dict[str, object]', body['message'])['content'] == 'try again'
+    assert cast('dict[str, object]', body['run_config'])['thread_id'] == 'thr-tt'
+
+
+def test_bound_thread_time_travel_executes_local_tools_like_invoke() -> None:
+    """The blocking rewind runs the agent's own tools and uploads their results."""
+    tool_results: list[dict[str, object]] = []
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == '/v1/threads/thr-tools/time-travel':
+            return httpx.Response(
+                HTTPStatus.ACCEPTED,
+                json={'thread_id': 'thr-tools', 'session_id': 'ses-tools', 'stream_position': 0},
+            )
+        if request.url.path == '/v1/sessions/ses-tools/tools/results':
+            tool_results.append(cast('dict[str, object]', json.loads(request.content)))
+            return httpx.Response(HTTPStatus.ACCEPTED, json={})
+        assert request.url.path == '/v1/sessions/ses-tools/events'
+        tool_call = {
+            'call_id': 'call-lookup',
+            'spec_ref': {'tool_id': 'lookup', 'namespace': 'sdk', 'version': 'v1'},
+            'arguments': {'city': 'Oslo'},
+            'lineage': {'session_id': 'ses-tools', 'invocation_id': 'inv-tools'},
+        }
+        start: dict[str, object] = {
+            'event_id': 'evt-tool',
+            'ordinal': 'ord-tool',
+            'type': 'system_tool_start',
+            'session_id': 'ses-tools',
+            'root_event_id': 'evt-root',
+            'payload': {'stage': 'tool_start', 'tool_name': 'lookup', 'tool_call': tool_call},
+            'ts': '2026-09-16T12:00:00Z',
+        }
+        return _time_travel_sse('ses-tools', [start])
+
+    client = Client(
+        config=ClientConfig(api_key='test-key', base_url=AnyUrl('http://testserver')),
+        transport=httpx.MockTransport(handler),
+    )
+    agent = Agent(name='tt-tools', client=client)
+
+    def lookup(city: str) -> str:
+        calls.append(city)
+        return f'sunny in {city}'
+
+    agent.add_tool(lookup, name='lookup')
+
+    response = agent.thread('thr-tools').time_travel('ses-checkpoint', 'weather?')
+
+    assert response.final_message.content == 'rewound answer'
+    assert calls == ['Oslo']
+    (batch,) = tool_results
+    (outcome,) = cast('list[dict[str, object]]', batch['outcomes'])
+    assert outcome['call_id'] == 'call-lookup'
+    assert outcome['status'] == 'ok'

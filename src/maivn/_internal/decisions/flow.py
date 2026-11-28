@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, cast
@@ -15,10 +16,11 @@ from maivn._internal.compat.invocation import (
     StructuredOutputInvocationBuilder,
 )
 from maivn._internal.decisions.flow_execution import DecisionStage, drain, execute, stream_execute
+from maivn._internal.decisions.gates import coerce_gate
 from maivn._internal.decisions.models import DecisionRequest
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Iterable, Iterator, Mapping
+    from collections.abc import AsyncGenerator, Callable, Iterable, Iterator
 
     from pydantic import BaseModel
 
@@ -27,6 +29,7 @@ if TYPE_CHECKING:
         DecisionInvocationResult,
         DecisionQuestion,
     )
+    from maivn._internal.decisions.gates import DecisionRequirement
     from maivn._internal.decisions.runtime import DecisionClient
     from maivn._internal.models import StreamEvent
 
@@ -47,6 +50,15 @@ def _name(value: object) -> None:
         raise ValueError(message)
 
 
+def _gates(require: object) -> bool:
+    """Whether ``require`` asks for any gate; an empty mapping never did."""
+    if require is None:
+        return False
+    if isinstance(require, Mapping):
+        return len(cast('Mapping[object, object]', require)) > 0
+    return True
+
+
 @dataclass(frozen=True, slots=True)
 class DecisionInvocationBuilder:
     """Define ordered local stages without triggering any platform decision or invocation."""
@@ -59,14 +71,14 @@ class DecisionInvocationBuilder:
     )
     _output_model: type[BaseModel] | None = field(default=None, repr=False, kw_only=True)
 
-    def decide(  # noqa: C901, PLR0913 - settled stage declaration contract.
+    def decide(  # noqa: PLR0913 - settled stage declaration contract.
         self,
         name: str,
         *,
         client: DecisionClient | None = None,
         questions: Mapping[str, DecisionQuestion],
         at: str = 'before',
-        require: Mapping[str, str] | None = None,
+        require: DecisionRequirement | None = None,
         max_concurrency: int = 4,
         native_batch: bool = False,
     ) -> DecisionInvocationBuilder:
@@ -85,7 +97,6 @@ class DecisionInvocationBuilder:
         if not 1 <= len(questions) <= _MAX_QUESTIONS:
             message = 'Decision stages require between one and 32 questions'
             raise ValueError(message)
-        gates = dict(require) if require is not None else {}
         copied: dict[str, DecisionQuestion] = {}
         for key, question in questions.items():
             _name(key)
@@ -96,26 +107,17 @@ class DecisionInvocationBuilder:
             else:
                 message = 'Decision questions must be requests or synchronous factories'
                 raise TypeError(message)
-        if at == 'after' and gates:
+        if at == 'after' and _gates(require):
             message = 'After decision stages cannot gate completed output'
             raise ValueError(message)
-        for key, value in gates.items():
-            if key not in copied or type(value) is not str:
-                message = 'Required decisions must name existing questions and string values'
-                raise ValueError(message)
-            question = copied[key]
-            if isinstance(question, DecisionRequest) and value not in {
-                choice.key for choice in question.choices
-            }:
-                message = 'Required decision value is not a declared choice'
-                raise ValueError(message)
+        gate = coerce_gate(require, copied)
         bound = client if client is not None else self._client
         stage = DecisionStage(
             name,
             bound,
             MappingProxyType(copied),
             at,
-            MappingProxyType(gates),
+            gate,
             max_concurrency,
             native_batch,
         )
@@ -211,7 +213,7 @@ class DecisionInvocationBuilder:
         include: Iterable[str] | str | None = None,
         exclude: Iterable[str] | str | None = None,
         on_event: Callable[[dict[str, object]], None] | None = None,
-        auto_verbose: bool = True,
+        auto_verbose: bool = False,
     ) -> DecisionInvocationBuilder:
         """Retain decision stages while routing underlying invocation events."""
         scope = EventInvocationBuilder(

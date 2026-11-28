@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable, Coroutine
 from http import HTTPStatus
 from typing import Any, TypeAlias, cast
 
 import httpx
+import pytest
 from pydantic import AnyUrl
 
 from maivn import Client, ClientConfig, Skill, SkillSet, SkillStep
+from maivn._internal.errors import MaivnHTTPError
 
 JsonObject: TypeAlias = dict[str, Any]
 _SyncHandler: TypeAlias = Callable[[httpx.Request], httpx.Response]
@@ -168,3 +171,43 @@ def _skill_set_response(set_id: str, *, member_ids: tuple[str, ...] = ()) -> Jso
         'description': 'Skill set.',
         'member_skill_ids': list(member_ids),
     }
+
+
+def test_skills_client_deletes_first_class_skills_sync_and_async() -> None:
+    """Skills created with skills.create or Agent.add_skill delete on /v1/skills/{id}."""
+    calls: list[tuple[str, str]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.path))
+        return httpx.Response(HTTPStatus.OK, json={'success': True})
+
+    client = _client(handler)
+
+    deleted = client.skills.delete('skill-renewal')
+    adeleted = asyncio.run(client.skills.adelete('skill-other'))
+
+    assert deleted.success is True
+    assert adeleted.success is True
+    assert calls == [
+        ('DELETE', '/v1/skills/skill-renewal'),
+        ('DELETE', '/v1/skills/skill-other'),
+    ]
+
+
+@pytest.mark.parametrize(
+    ('status', 'code'),
+    [
+        (HTTPStatus.NOT_FOUND, 'unknown_skill'),
+        (HTTPStatus.SERVICE_UNAVAILABLE, 'read_only_breakglass'),
+    ],
+)
+def test_skills_client_delete_surfaces_platform_refusals(status: HTTPStatus, code: str) -> None:
+    """An unknown id or a read-only platform raises instead of reporting success."""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, json={'code': code, 'reason': code})
+
+    with pytest.raises(MaivnHTTPError) as raised:
+        _client(handler).skills.delete('skill-missing')
+
+    assert raised.value.status_code == status

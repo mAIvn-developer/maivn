@@ -24,7 +24,11 @@ from maivn._internal.concurrent_jobs import (
     ConcurrentJobsLimitError,
     concurrent_jobs_wait,
 )
-from maivn._internal.errors import MaivnHTTPError
+from maivn._internal.errors import (
+    HOSTED_JOB_LOCAL_TOOLS_ERROR_CODE,
+    HostedJobLocalToolsError,
+    MaivnHTTPError,
+)
 from maivn._internal.plan_limits import PLAN_LIMIT_ERROR_CODE, PlanLimitExceededError
 from maivn._internal.tls import tls_context
 from maivn._internal.tracing import SdkTracing
@@ -371,6 +375,8 @@ def _raise_for_status(response: httpx.Response) -> None:
     error_type: type[MaivnHTTPError] = MaivnHTTPError
     if code == PLAN_LIMIT_ERROR_CODE:
         error_type = PlanLimitExceededError
+    elif code == HOSTED_JOB_LOCAL_TOOLS_ERROR_CODE:
+        error_type = HostedJobLocalToolsError
     elif code == CONCURRENT_JOBS_ERROR_CODE:
         error_type = ConcurrentJobsLimitError
         if not isinstance(retry_after, int):

@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Literal, cast, overload
 
 from maivn._internal.api.async_stream import run_blocking
 from maivn._internal.client import Client
@@ -21,6 +21,7 @@ from maivn._internal.compat.interrupts import (
 )
 from maivn._internal.compat.invocation import (
     EventInvocationBuilder,
+    coerce_final_tool_result,
     response_from_stream_events,
     run_abatch,
     run_batch,
@@ -90,6 +91,7 @@ from maivn._internal.thread import BoundThread
 if TYPE_CHECKING:
     from collections.abc import (
         AsyncGenerator,
+        Awaitable,
         Callable,
         Generator,
         Iterable,
@@ -104,11 +106,13 @@ if TYPE_CHECKING:
         MemoryConfig,
         SystemToolsConfig,
     )
+    from maivn._internal.compat.privacy import RedactionPreviewResponse
     from maivn._internal.compat.tooling import (
         ToolTarget,
     )
     from maivn._internal.decisions.flow import DecisionInvocationBuilder
     from maivn._internal.decisions.flow_models import DecisionQuestion
+    from maivn._internal.decisions.gates import DecisionRequirement
     from maivn._internal.decisions.runtime import DecisionClient
     from maivn._internal.models import (
         ApprovalDecision,
@@ -232,7 +236,7 @@ class Swarm:
         client: DecisionClient,
         questions: Mapping[str, DecisionQuestion],
         at: Literal['before', 'after'] = 'before',
-        require: Mapping[str, str] | None = None,
+        require: DecisionRequirement | None = None,
         max_concurrency: int = 4,
         native_batch: bool = False,
     ) -> DecisionInvocationBuilder:
@@ -285,7 +289,9 @@ class Swarm:
             stream_response=stream_response,
             origin=origin,
         )
-        resolved_messages = messages_with_system_prompt(messages, self.system_prompt)
+        resolved_messages = messages_with_system_prompt(
+            messages, self.system_prompt, turn_scoped=True
+        )
         hooks = scope_execution_hooks(self)
         if stream_response or verbose or has_member_execution_hooks(self):
             events = stream_with_member_hooks(
@@ -305,11 +311,14 @@ class Swarm:
             )
             if verbose:
                 events = reported_stream(events, create_reporter())
-            return response_with_thread_id(
-                response_from_stream_events(events),
-                resolved_options.thread_id,
+            return coerce_final_tool_result(
+                response_with_thread_id(
+                    response_from_stream_events(events),
+                    resolved_options.thread_id,
+                ),
+                self._final_output_tools(),
             )
-        return invoke_with_scope_hooks(
+        response = invoke_with_scope_hooks(
             lambda: self._client.invoke(
                 resolved_messages,
                 options=resolved_options,
@@ -321,6 +330,7 @@ class Swarm:
             scope=self,
             messages=resolved_messages,
         )
+        return coerce_final_tool_result(response, self._final_output_tools())
 
     def allow_followup_questions(
         self,
@@ -378,7 +388,9 @@ class Swarm:
             stream_response=stream_response,
             origin=origin,
         )
-        resolved_messages = messages_with_system_prompt(messages, self.system_prompt)
+        resolved_messages = messages_with_system_prompt(
+            messages, self.system_prompt, turn_scoped=True
+        )
         hooks = scope_execution_hooks(self)
         if stream_response or verbose or has_member_execution_hooks(self):
             reporter = create_reporter() if verbose else None
@@ -400,11 +412,14 @@ class Swarm:
                     self,
                 )
             ]
-            return response_with_thread_id(
-                response_from_stream_events(events),
-                resolved_options.thread_id,
+            return coerce_final_tool_result(
+                response_with_thread_id(
+                    response_from_stream_events(events),
+                    resolved_options.thread_id,
+                ),
+                self._final_output_tools(),
             )
-        return await async_invoke_with_scope_hooks(
+        response = await async_invoke_with_scope_hooks(
             lambda: self._client.ainvoke(
                 resolved_messages,
                 options=resolved_options,
@@ -416,6 +431,7 @@ class Swarm:
             scope=self,
             messages=resolved_messages,
         )
+        return coerce_final_tool_result(response, self._final_output_tools())
 
     @refuse_removed_keywords('Swarm.stream()', REMOVED_CALL_SETTINGS)
     def stream(
@@ -439,7 +455,9 @@ class Swarm:
         """Stream swarm events through the API."""
         _validate_swarm_force_final_tool(self, force_final_tool=force_final_tool)
         self._ensure_resources_registered()
-        resolved_messages = messages_with_system_prompt(messages, self.system_prompt)
+        resolved_messages = messages_with_system_prompt(
+            messages, self.system_prompt, turn_scoped=True
+        )
         events = stream_with_member_hooks(
             stream_with_scope_hooks(
                 self._client.stream(
@@ -492,7 +510,9 @@ class Swarm:
         _validate_swarm_force_final_tool(self, force_final_tool=force_final_tool)
         await self._aensure_resources_registered()
         reporter = create_reporter() if verbose else None
-        resolved_messages = messages_with_system_prompt(messages, self.system_prompt)
+        resolved_messages = messages_with_system_prompt(
+            messages, self.system_prompt, turn_scoped=True
+        )
         events = astream_with_member_hooks(
             ainvoke_with_scope_hooks(
                 lambda: self._client.astream(
@@ -532,7 +552,7 @@ class Swarm:
         include: Iterable[str] | str | None = None,
         exclude: Iterable[str] | str | None = None,
         on_event: Callable[[dict[str, object]], None] | None = None,
-        auto_verbose: bool = True,
+        auto_verbose: bool = False,
     ) -> EventInvocationBuilder:
         """Return a bound event-stream invocation wrapper."""
         return EventInvocationBuilder(
@@ -543,29 +563,108 @@ class Swarm:
             auto_verbose=auto_verbose,
         )
 
+    def preview_redaction(
+        self, prompt: SdkMessagesInput, **preview_options: object
+    ) -> RedactionPreviewResponse:
+        """Preview the shielded copy this swarm would send, system prompt included.
+
+        Prepends ``system_prompt`` exactly as :meth:`invoke` does, so
+        ``preview.approved_messages()`` can be passed straight back to
+        :meth:`invoke` with ``RunOptions(redaction_preview_id=...)``. Keyword
+        options are those of :meth:`Client.preview_redaction`.
+        """
+        return run_blocking(lambda: self.apreview_redaction(prompt, **preview_options))
+
+    async def apreview_redaction(
+        self, prompt: SdkMessagesInput, **preview_options: object
+    ) -> RedactionPreviewResponse:
+        """Asynchronously preview the shielded copy, system prompt included."""
+        messages = messages_with_system_prompt(prompt, self.system_prompt)
+        preview = cast(
+            'Callable[..., Awaitable[RedactionPreviewResponse]]', self._client.apreview_redaction
+        )
+        return await preview(messages, **preview_options)
+
+    @overload
     def batch(
         self,
         inputs: Iterable[SdkMessagesInput],
         *,
         max_concurrency: int | None = None,
+        return_exceptions: Literal[False] = False,
         **invoke_kwargs: object,
-    ) -> list[InvokeResponse]:
-        """Invoke this swarm for multiple inputs concurrently."""
-        return run_batch(self, inputs, max_concurrency=max_concurrency, invoke_kwargs=invoke_kwargs)
+    ) -> list[InvokeResponse]: ...
+
+    @overload
+    def batch(
+        self,
+        inputs: Iterable[SdkMessagesInput],
+        *,
+        max_concurrency: int | None = None,
+        return_exceptions: Literal[True],
+        **invoke_kwargs: object,
+    ) -> list[InvokeResponse | BaseException]: ...
+
+    def batch(
+        self,
+        inputs: Iterable[SdkMessagesInput],
+        *,
+        max_concurrency: int | None = None,
+        return_exceptions: bool = False,
+        **invoke_kwargs: object,
+    ) -> list[InvokeResponse] | list[InvokeResponse | BaseException]:
+        """Invoke this swarm for multiple inputs concurrently.
+
+        ``max_concurrency=None`` uses ``DEFAULT_BATCH_CONCURRENCY`` (shared with
+        :meth:`abatch`). With ``return_exceptions=True`` a failing input yields
+        its exception in place and the other inputs still return.
+        """
+        return run_batch(
+            self,
+            inputs,
+            max_concurrency=max_concurrency,
+            invoke_kwargs=invoke_kwargs,
+            return_exceptions=return_exceptions,
+        )
+
+    @overload
+    async def abatch(
+        self,
+        inputs: Iterable[SdkMessagesInput],
+        *,
+        max_concurrency: int | None = None,
+        return_exceptions: Literal[False] = False,
+        **invoke_kwargs: object,
+    ) -> list[InvokeResponse]: ...
+
+    @overload
+    async def abatch(
+        self,
+        inputs: Iterable[SdkMessagesInput],
+        *,
+        max_concurrency: int | None = None,
+        return_exceptions: Literal[True],
+        **invoke_kwargs: object,
+    ) -> list[InvokeResponse | BaseException]: ...
 
     async def abatch(
         self,
         inputs: Iterable[SdkMessagesInput],
         *,
         max_concurrency: int | None = None,
+        return_exceptions: bool = False,
         **invoke_kwargs: object,
-    ) -> list[InvokeResponse]:
-        """Asynchronously invoke this swarm for multiple inputs concurrently."""
+    ) -> list[InvokeResponse] | list[InvokeResponse | BaseException]:
+        """Asynchronously invoke this swarm for multiple inputs concurrently.
+
+        Same concurrency default and ``return_exceptions`` semantics as :meth:`batch`.
+        """
         return await run_abatch(
             self,
             inputs,
             max_concurrency=max_concurrency,
             invoke_kwargs=invoke_kwargs,
+            return_exceptions=return_exceptions,
         )
 
     def start_thread(
@@ -819,6 +918,21 @@ class Swarm:
                 yield event
         finally:
             await events.aclose()
+
+    def _final_output_tools(self) -> list[ToolMetadata]:
+        """Return the tools whose final-tool model may type ``response.result``.
+
+        The designated ``use_as_final_output`` member wins, then a swarm-scope
+        final tool, then every member's tools; ambiguity is resolved by
+        :func:`final_tool_result_model` returning no model.
+        """
+        designated = [agent for agent in self.agents if agent.use_as_final_output]
+        if len(designated) == 1:
+            return designated[0].compile_tools()
+        swarm_tools = self.compile_tools()
+        if has_final_tool(swarm_tools):
+            return swarm_tools
+        return [tool for agent in self.agents for tool in agent.compile_tools()]
 
     def compile_tools(self) -> list[ToolMetadata]:
         """Return the v1-compatible cached local tool metadata list."""
@@ -1103,6 +1217,13 @@ def _validate_swarm_force_final_tool(swarm: Swarm, *, force_final_tool: bool) ->
             'Swarm.invoke(force_final_tool=True) has conflicting final-output '
             'declarations: the swarm owns a swarm-scope final_tool and '
             f'sub-agent(s) {names} are marked use_as_final_output=True.'
+        )
+        raise ValueError(message)
+    if len(final_output_agents) > 1:
+        names = [agent.name for agent in final_output_agents]
+        message = (
+            'Swarm.invoke(force_final_tool=True) is ambiguous: multiple agents are marked '
+            f'use_as_final_output=True: {names}. Mark exactly one.'
         )
         raise ValueError(message)
     if not swarm_final and not final_output_agents and not agents_with_final_tool:

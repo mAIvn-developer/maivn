@@ -418,6 +418,14 @@ def validate_approved_messages(
         )
     ):
         message = 'redaction_preview_mismatch'
+        unapproved = [m for m in messages if not isinstance(m, _ApprovedMessage)]
+        if unapproved and all(m.role == 'system' for m in unapproved):
+            message += (
+                ': a system message that was not part of the preview was added to the '
+                'approved copy (usually the Agent or Swarm system_prompt). Preview with '
+                'agent.preview_redaction(...) / swarm.preview_redaction(...) so the system '
+                'prompt is included in what you approve.'
+            )
         raise ValueError(message)
 
 

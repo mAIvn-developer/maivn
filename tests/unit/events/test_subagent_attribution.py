@@ -273,3 +273,14 @@ def test_raw_sse_events_are_never_treated_as_children() -> None:
 
     dumped = [event.model_dump(exclude_none=True) for event in events]
     assert _assistant_text(dumped) == [('msg-1', 'Hi')]
+
+
+def test_child_with_an_id_is_named_like_its_parent() -> None:
+    """A child that runs under a developer-set id is still labelled by its agent name."""
+    stream = _Stream()
+    payload = _received('agt-case-law-7')
+    cast('dict[str, object]', payload['run_config'])['agent_name'] = 'Case law analyst'
+
+    events = stream.send('assignment_received', payload, session_id=CHILD_A, parent_session_id=ROOT)
+
+    assert _assignment(events[0])['agent_name'] == 'Case law analyst'

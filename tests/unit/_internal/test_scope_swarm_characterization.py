@@ -454,6 +454,24 @@ def test_swarm_validation_rejects_conflicting_final_output_declarations() -> Non
     )
 
 
+def test_swarm_force_final_tool_rejects_two_designated_members_locally() -> None:
+    """Two ``use_as_final_output`` members raise ValueError before any request is sent."""
+    doubled = Swarm(
+        name='double',
+        agents=[_final_agent('one', designated=True), _final_agent('two', designated=True)],
+    )
+
+    with pytest.raises(ValueError) as forced:  # noqa: PT011 - exact message asserted below.
+        _ = doubled.invoke('go', force_final_tool=True)
+    with pytest.raises(ValueError, match='multiple agents are marked use_as_final_output'):
+        _ = asyncio.run(doubled.ainvoke('go', force_final_tool=True))
+
+    assert str(forced.value) == (
+        'Swarm.invoke(force_final_tool=True) is ambiguous: multiple agents are marked '
+        "use_as_final_output=True: ['one', 'two']. Mark exactly one."
+    )
+
+
 def test_swarm_skill_authoring_scopes_records_to_the_swarm(tmp_path: Path) -> None:
     """Skills and skill sets register under the swarm scope and pin created skills."""
     server = _Server()

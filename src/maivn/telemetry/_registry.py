@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from threading import RLock
 from typing import TYPE_CHECKING
 
+from maivn._internal.models import is_local_tool_outcome
+
 from ._projection import project_stream_event
 
 if TYPE_CHECKING:
@@ -89,7 +91,14 @@ def register_listener(listener: TelemetryListener) -> TelemetrySubscription:
 
 
 def publish_stream_event(event: StreamEvent) -> None:
-    """Publish one event to a stable listener snapshot without leaking failures."""
+    """Publish one event to a stable listener snapshot without leaking failures.
+
+    The SDK's local projection of a tool outcome is skipped: the server echoes the
+    authoritative outcome for the same call, so publishing both reported every
+    local tool as completing twice.
+    """
+    if is_local_tool_outcome(event):
+        return
     with _LOCK:
         listeners = tuple(_LISTENERS.values())
     projected = project_stream_event(event)

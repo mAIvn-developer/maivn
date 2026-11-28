@@ -660,6 +660,25 @@
   },
   {
    "body": null,
+   "driver": "memory_user_erasure",
+   "enumerated": [
+    "$"
+   ],
+   "method": "DELETE",
+   "path": "/v1/memory/users/cust_1",
+   "query": [],
+   "reads": [
+    "enrichment_receipts_deleted",
+    "graph_assertions_deleted",
+    "insights_deleted",
+    "skills_deleted",
+    "user_id"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
    "driver": "private_delete",
    "enumerated": [
     "$"
@@ -1229,6 +1248,28 @@
    "driver": "run_bound_thread",
    "enumerated": [],
    "method": "GET",
+   "path": "/v1/sessions/ses_1/events",
+   "query": [],
+   "reads": [],
+   "response": "sse",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "run_bound_thread",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/sessions/ses_1/events",
+   "query": [],
+   "reads": [],
+   "response": "sse",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "run_bound_thread",
+   "enumerated": [],
+   "method": "GET",
    "path": "/v1/threads/thr_1/events",
    "query": [
     "from_position"
@@ -1246,6 +1287,32 @@
    "query": [],
    "reads": [],
    "response": "sse",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "run_hosted_jobs",
+   "enumerated": [
+    "$"
+   ],
+   "method": "GET",
+   "path": "/v1/jobs/job-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+   "query": [],
+   "reads": [
+    "deadline_at",
+    "final_message",
+    "idle_deadline_at",
+    "max_expense_usd",
+    "max_steps",
+    "profile",
+    "progress_position",
+    "result",
+    "session_id",
+    "state",
+    "steps_used",
+    "terminal_reason"
+   ],
+   "response": "json",
    "status": 200
   },
   {
@@ -1714,6 +1781,21 @@
     "steps[].parameters",
     "steps[].tool",
     "updated_at"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "skills_records",
+   "enumerated": [
+    "$"
+   ],
+   "method": "DELETE",
+   "path": "/v1/skills/skl_1",
+   "query": [],
+   "reads": [
+    "success"
    ],
    "response": "json",
    "status": 200
@@ -2376,6 +2458,50 @@
    "status": 200
   },
   {
+   "body": null,
+   "driver": "webhook_secret_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "webhook_secret_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "webhook_secret_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "webhook_secret_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/logout",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
    "body": {
     "$content-type": "application/octet-stream"
    },
@@ -2468,6 +2594,42 @@
    ],
    "response": "json",
    "status": 201
+  },
+  {
+   "body": {
+    "action": "string",
+    "number": "integer",
+    "pull_request": {
+     "base": {
+      "ref": "string"
+     },
+     "head": {
+      "ref": "string"
+     },
+     "merged": "boolean",
+     "number": "integer",
+     "state": "string",
+     "title": "string",
+     "user": {
+      "login": "string"
+     }
+    },
+    "repository": {
+     "full_name": "string",
+     "name": "string"
+    },
+    "sender": {
+     "login": "string"
+    }
+   },
+   "driver": "send_test_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/connections/conn_1/events",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 202
   },
   {
    "body": {
@@ -3990,6 +4152,38 @@
   },
   {
    "body": {
+    "api_version": "string",
+    "created": "integer",
+    "data": {
+     "object": {
+      "amount": "integer",
+      "amount_received": "integer",
+      "currency": "string",
+      "customer": "string",
+      "id": "string",
+      "metadata": {
+       "source": "string"
+      },
+      "object": "string",
+      "status": "string"
+     }
+    },
+    "id": "string",
+    "livemode": "boolean",
+    "object": "string",
+    "type": "string"
+   },
+   "driver": "send_test_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/connections/conn_1/events",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 202
+  },
+  {
+   "body": {
     "approved": "boolean",
     "decided_by": "string",
     "reason": "string"
@@ -4956,6 +5150,251 @@
     ]
    },
    "driver": "run_threads",
+   "enumerated": [
+    "$"
+   ],
+   "method": "POST",
+   "path": "/v1/threads/thr_1/time-travel",
+   "query": [],
+   "reads": [
+    "session_id",
+    "stream_position",
+    "thread_id"
+   ],
+   "response": "json",
+   "status": 202
+  },
+  {
+   "body": {
+    "attached_skill_ids": [
+     "string"
+    ],
+    "auto_skills": "boolean",
+    "auto_skills_limit": "integer",
+    "auto_skills_query": "string",
+    "auto_skills_skill_set": "string",
+    "branch_from_message_id": "string",
+    "checkpoint_id": "string",
+    "followup_questions": {
+     "max_questions_per_run": "integer",
+     "max_questions_per_thread": "integer",
+     "response_schema": {
+      "type": "string"
+     },
+     "timeout_seconds": "integer"
+    },
+    "max_output": "integer",
+    "memory": {
+     "enabled": "boolean",
+     "graph_extraction": {
+      "enabled": "boolean",
+      "max_count": "integer"
+     },
+     "insight_extraction": {
+      "enabled": "boolean",
+      "max_count": "integer"
+     },
+     "level": "string",
+     "persistence_mode": "string",
+     "retrieval": {
+      "graph_enabled": "boolean",
+      "insights_enabled": "boolean",
+      "max_context_chars": "integer",
+      "max_graph_assertions": "integer",
+      "max_insights": "integer",
+      "max_resources": "integer",
+      "max_skills": "integer",
+      "resources_enabled": "boolean",
+      "skills_enabled": "boolean"
+     },
+     "skill_extraction": {
+      "enabled": "boolean",
+      "max_count": "integer"
+     }
+    },
+    "message": {
+     "content": "string",
+     "message_id": "string",
+     "role": "string",
+     "ts": "string"
+    },
+    "model": "string",
+    "output_schema": {
+     "name": "string",
+     "schema": {
+      "properties": {
+       "text": {
+        "type": "string"
+       }
+      },
+      "type": "string"
+     }
+    },
+    "reasoning": "string",
+    "run_config": {
+     "agent_id": "string",
+     "client_timezone": "string",
+     "invocation_id": "string",
+     "model_directive": "string",
+     "origin": "string",
+     "planning": {
+      "tier": "string"
+     },
+     "project_id": "string",
+     "routing_preference": "string",
+     "sdk_deployment_timezone": "string",
+     "session_id": "string",
+     "swarm_id": "string",
+     "system_model_choices": {
+      "compose_argument": {
+       "tier": "string"
+      },
+      "repl": {
+       "tier": "string"
+      },
+      "thinking": {
+       "tier": "string"
+      }
+     },
+     "thread_id": "string",
+     "user_id": "string"
+    },
+    "stream_deltas": "boolean",
+    "stream_response": "boolean",
+    "system_tools_config": {
+     "allow_private_data_in_system_tools": "boolean",
+     "allow_private_data_placeholders_in_system_tools": "boolean",
+     "allowed_system_tools": [
+      "string"
+     ],
+     "approved_compose_argument_targets": [
+      "string"
+     ]
+    }
+   },
+   "driver": "run_bound_thread",
+   "enumerated": [
+    "$"
+   ],
+   "method": "POST",
+   "path": "/v1/threads/thr_1/time-travel",
+   "query": [],
+   "reads": [
+    "session_id",
+    "stream_position",
+    "thread_id"
+   ],
+   "response": "json",
+   "status": 202
+  },
+  {
+   "body": {
+    "attached_skill_ids": [
+     "string"
+    ],
+    "auto_skills": "boolean",
+    "auto_skills_limit": "integer",
+    "auto_skills_query": "string",
+    "auto_skills_skill_set": "string",
+    "checkpoint_id": "string",
+    "followup_questions": {
+     "max_questions_per_run": "integer",
+     "max_questions_per_thread": "integer",
+     "response_schema": {
+      "type": "string"
+     },
+     "timeout_seconds": "integer"
+    },
+    "max_output": "integer",
+    "memory": {
+     "enabled": "boolean",
+     "graph_extraction": {
+      "enabled": "boolean",
+      "max_count": "integer"
+     },
+     "insight_extraction": {
+      "enabled": "boolean",
+      "max_count": "integer"
+     },
+     "level": "string",
+     "persistence_mode": "string",
+     "retrieval": {
+      "graph_enabled": "boolean",
+      "insights_enabled": "boolean",
+      "max_context_chars": "integer",
+      "max_graph_assertions": "integer",
+      "max_insights": "integer",
+      "max_resources": "integer",
+      "max_skills": "integer",
+      "resources_enabled": "boolean",
+      "skills_enabled": "boolean"
+     },
+     "skill_extraction": {
+      "enabled": "boolean",
+      "max_count": "integer"
+     }
+    },
+    "message": {
+     "content": "string",
+     "message_id": "string",
+     "role": "string",
+     "ts": "string"
+    },
+    "model": "string",
+    "output_schema": {
+     "name": "string",
+     "schema": {
+      "properties": {
+       "text": {
+        "type": "string"
+       }
+      },
+      "type": "string"
+     }
+    },
+    "reasoning": "string",
+    "run_config": {
+     "agent_id": "string",
+     "client_timezone": "string",
+     "invocation_id": "string",
+     "model_directive": "string",
+     "origin": "string",
+     "planning": {
+      "tier": "string"
+     },
+     "project_id": "string",
+     "routing_preference": "string",
+     "sdk_deployment_timezone": "string",
+     "session_id": "string",
+     "swarm_id": "string",
+     "system_model_choices": {
+      "compose_argument": {
+       "tier": "string"
+      },
+      "repl": {
+       "tier": "string"
+      },
+      "thinking": {
+       "tier": "string"
+      }
+     },
+     "thread_id": "string",
+     "user_id": "string"
+    },
+    "stream_deltas": "boolean",
+    "stream_response": "boolean",
+    "system_tools_config": {
+     "allow_private_data_in_system_tools": "boolean",
+     "allow_private_data_placeholders_in_system_tools": "boolean",
+     "allowed_system_tools": [
+      "string"
+     ],
+     "approved_compose_argument_targets": [
+      "string"
+     ]
+    }
+   },
+   "driver": "run_bound_thread",
    "enumerated": [
     "$"
    ],
@@ -12025,6 +12464,40 @@
   },
   {
    "body": {
+    "data": {
+     "message": "string"
+    },
+    "event_id": "string",
+    "event_type": "string"
+   },
+   "driver": "send_test_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/connections/conn_1/events",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 202
+  },
+  {
+   "body": {
+    "data": {
+     "message": "string"
+    },
+    "event_id": "string",
+    "event_type": "string"
+   },
+   "driver": "send_test_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/triggers/trg_1/invoke",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 202
+  },
+  {
+   "body": {
     "description": "string",
     "id": "string",
     "name": "string",
@@ -12384,6 +12857,21 @@
     "remember_me": "boolean"
    },
    "driver": "connection_setup_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/login",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "email": "string",
+    "password": "string",
+    "remember_me": "boolean"
+   },
+   "driver": "webhook_secret_cli",
    "enumerated": [],
    "method": "POST",
    "path": "/v1/auth/login",
@@ -12968,6 +13456,19 @@
    "reads": [
     "session_id"
    ],
+   "response": "json",
+   "status": 201
+  },
+  {
+   "body": {
+    "name": "string"
+   },
+   "driver": "webhook_secret_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections/webhook-secrets",
+   "query": [],
+   "reads": [],
    "response": "json",
    "status": 201
   },

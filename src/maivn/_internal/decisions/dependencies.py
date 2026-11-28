@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from maivn._internal.token_usage import TokenUsageByCategory
 
 
+from maivn._internal.decisions.gates import DecisionGate, DecisionRequirement, detach_requirement
 from maivn._internal.decisions.models import DecisionRequest, DecisionResult
 from maivn._internal.decisions.usage import summarize_decision_usage
 from maivn._internal.private_model_inputs import validate_private_models
@@ -46,15 +47,16 @@ class DecisionStep:
     name: str
     questions: Mapping[str, DecisionQuestion] = field(kw_only=True, repr=False)
     after: str | tuple[str, ...] = field(default=(), kw_only=True)
-    require: Mapping[str, str] | None = field(default=None, kw_only=True, repr=False)
+    require: DecisionRequirement | None = field(default=None, kw_only=True, repr=False)
     client: DecisionClient | None = field(default=None, kw_only=True, repr=False)
     max_concurrency: int = field(default=4, kw_only=True)
 
     def __post_init__(self) -> None:
         """Detach caller-owned declaration mappings."""
         object.__setattr__(self, 'questions', MappingProxyType(dict(self.questions)))
-        if self.require is not None:
-            object.__setattr__(self, 'require', MappingProxyType(dict(self.require)))
+        require = cast('object', self.require)
+        if require is not None and not isinstance(require, DecisionGate):
+            object.__setattr__(self, 'require', detach_requirement(require))
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +78,8 @@ class DecisionCallResult:
     value: object = field(repr=False)
     decisions: DecisionResults = field(repr=False)
     skipped_by: str | None = None
+    skipped_gate: DecisionGate | None = field(default=None, repr=False)
+    """The definitely-false part of the ``skipped_by`` stage's gate, or None."""
 
     @property
     def token_usage_by_category(self) -> TokenUsageByCategory:
@@ -368,15 +372,18 @@ async def execute_decision_call(  # noqa: C901 - one owned DAG scheduling loop.
                     pending.remove(name)
             done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
             # Inspect every completion before scheduling any successors.
-            skipped: str | None = None
+            skipped: tuple[str, DecisionGate] | None = None
             for task in done:
                 name = running.pop(task)
                 records[name] = task.result()
-                if rejected(stages[name][0], records[name]):
-                    skipped = name
+                blocked = rejected(stages[name][0], records[name])
+                if blocked is not None:
+                    skipped = (name, blocked)
             if skipped is not None:
                 await drain(cast('list[asyncio.Task[object]]', list(running)))
-                return DecisionCallResult('skipped', None, immutable_results(records), skipped)
+                return DecisionCallResult(
+                    'skipped', None, immutable_results(records), skipped[0], skipped[1]
+                )
         injected = dict(bound)
         for group in groups:
             if group.arg_name is not None:

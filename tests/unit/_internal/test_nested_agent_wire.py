@@ -133,3 +133,16 @@ def test_same_target_shared_by_member_and_delegate_is_registered_once() -> None:
     member.toolify(name='shared')(shared)
     delegate.toolify(name='shared')(shared)
     assert [tool.name for tool in swarm_member_tools([member])].count('shared') == 1
+
+
+def test_delegate_and_member_specs_carry_a_developer_set_agent_id() -> None:
+    """The id travels beside the name, so a delegated run executes under that id."""
+    member = Agent(name='Writer', agent_id='agt-writer', api_key='test-key')
+    researcher = Agent(name='Researcher', agent_id='agt-research', api_key='test-key')
+    plain = _agent('Editor')
+    _depends(member, researcher, 'brief')
+    payload: Any = swarm_roster_payload([member, plain])
+    writer, editor = payload['agents']
+    assert (writer['name'], writer['agent_id']) == ('Writer', 'agt-writer')
+    assert writer['agents'][0]['agent_id'] == 'agt-research'
+    assert 'agent_id' not in editor

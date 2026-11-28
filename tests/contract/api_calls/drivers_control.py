@@ -33,6 +33,8 @@ from maivn import Agent, Trigger
 from maivn._internal import automatic_vault
 from maivn._internal.claiming import ClaimedWork, RunReport, WorkClaimer, WorkLoop
 from maivn._internal.connection_setup_cli import run_connections
+from maivn._internal.send_test_cli import run_send_test
+from maivn._internal.webhook_secret_cli import run_webhook_secret
 from maivn.connection_events import FormPublisher
 from tests.contract.api_calls.recording import BASE_URL, FakeApi, Reply
 
@@ -628,6 +630,72 @@ async def connection_setup_cli(api: FakeApi) -> None:
                 await asyncio.to_thread(run_connections, arguments)
 
 
+async def webhook_secret_cli(api: FakeApi) -> None:
+    """Mint one on_webhook signing secret through the terminal command's code."""
+    api.answer(
+        'GET',
+        '/v1/auth/csrf',
+        Reply(
+            json={'csrf_header_name': 'x-csrf-token', 'csrf_token': 'csrf_1'},
+            headers={'set-cookie': 'session=human; Path=/; Secure'},
+        ),
+    )
+    api.answer('POST', '/v1/auth/login', Reply(json={'csrf_header_name': 'x-csrf-token'}))
+    api.answer('POST', '/v1/auth/logout', Reply(json={'success': True}))
+    api.answer(
+        'POST',
+        f'/v1/projects/{UUID_PROJECT}/connections/webhook-secrets',
+        Reply(
+            status=201,
+            json={
+                'webhook_secret': {
+                    'name': 'billing-events',
+                    'secret_ref': f'vault://project-webhook-secret:{UUID_PROJECT}:billing-events',
+                    'created_at': '2026-11-27T12:00:00Z',
+                    'updated_at': '2026-11-27T12:00:00Z',
+                },
+                'one_time_secret': 'one-time-secret-1',
+                'rotated': False,
+            },
+        ),
+    )
+    with tempfile.TemporaryDirectory() as folder:
+        arguments = [
+            '--base-url',
+            BASE_URL,
+            '--project-id',
+            UUID_PROJECT,
+            '--email',
+            'developer@example.test',
+            '--name',
+            'billing-events',
+            '--secret-file',
+            str(Path(folder) / 'private' / 'secret.json'),
+            '--credentials-stdin',
+        ]
+        stdin = json.dumps({'password': 'a-long-test-password'}) + '\n'
+        with _routed_through(api, stdin):
+            await asyncio.to_thread(run_webhook_secret, arguments)
+
+
+async def send_test_cli(api: FakeApi) -> None:
+    """Sign one sample delivery to an on_webhook trigger and to each connection kind."""
+    api.answer('POST', '/v1/triggers/trg_1/invoke', Reply(status=202, json={'accepted': True}))
+    for _ in range(3):
+        api.answer(
+            'POST', '/v1/connections/conn_1/events', Reply(status=202, json={'accepted': True})
+        )
+    shapes = [
+        ['--trigger-id', 'trg_1'],
+        ['--connection-id', 'conn_1', '--kind', 'incoming_webhook'],
+        ['--connection-id', 'conn_1', '--kind', 'stripe_webhook'],
+        ['--connection-id', 'conn_1', '--kind', 'github_app'],
+    ]
+    for shape in shapes:
+        with _routed_through(api, 'send-test-secret-1\n'):
+            await asyncio.to_thread(run_send_test, ['--base-url', BASE_URL, *shape])
+
+
 async def form_publisher(api: FakeApi) -> None:
     """Publish one signed form submission to a saved connection's receiver."""
     api.answer('POST', '/v1/connections/conn_1/events', Reply(status=202, json={'accepted': True}))
@@ -723,6 +791,8 @@ DRIVERS = (
     claiming_loop_abandoned,
     serving_run,
     connection_setup_cli,
+    webhook_secret_cli,
+    send_test_cli,
     form_publisher,
     vault_identity,
 )

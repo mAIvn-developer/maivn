@@ -12,6 +12,7 @@ from maivn._internal.skills.markdown import (
 )
 from maivn._internal.skills.models import (
     Skill,
+    SkillDeleteResponse,
     SkillOrigin,
     SkillScopeRequest,
     SkillSet,
@@ -24,6 +25,7 @@ __all__ = [
     'Skill',
     'SkillChildNotFoundError',
     'SkillCycleError',
+    'SkillDeleteResponse',
     'SkillFrontmatterError',
     'SkillMarkdownError',
     'SkillOrigin',

@@ -63,9 +63,10 @@ def _identity(
     if known is not None:
         return known
     run_config = coerce_mapping(payload.get('run_config'))
+    agent_name = clean_text(run_config.get('agent_name'))
     agent_id = clean_text(run_config.get('agent_id'))
     identity = (
-        subagent_display_name(agent_id) if agent_id else _FALLBACK_AGENT_NAME,
+        agent_name or (subagent_display_name(agent_id) if agent_id else _FALLBACK_AGENT_NAME),
         clean_text(run_config.get('swarm_id')),
     )
     state.subagent_identities[child] = identity

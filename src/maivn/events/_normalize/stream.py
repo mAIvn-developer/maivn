@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, cast
 
 from pydantic import ValidationError
 
-from maivn._internal.models import StreamEvent
+from maivn._internal.models import StreamEvent, is_local_tool_outcome
 from maivn._internal.reporting.app_event_payloads import APP_EVENT_CONTRACT_VERSION
 from maivn.events._models import (
     AppEvent,
@@ -15,7 +15,10 @@ from maivn.events._models import (
     PositionedTaskList,
     RawSSEEvent,
 )
-from maivn.events._vocabulary import TASK_LIST_UPDATED_EVENT_NAME
+from maivn.events._vocabulary import (
+    SYSTEM_TOOL_COMPLETE_EVENT_NAME,
+    TASK_LIST_UPDATED_EVENT_NAME,
+)
 
 from .context import NormalizationOptions
 from .handlers import EVENT_HANDLERS
@@ -104,6 +107,11 @@ def normalize_stream_event(
         tool_name_map,
         tool_metadata_map,
     )
+    if name == SYSTEM_TOOL_COMPLETE_EVENT_NAME and is_local_tool_outcome(event):
+        # The SDK's own local completion carries no result; the server's echo for
+        # the same call is authoritative and carries it. Emitting both reported
+        # every local tool as completing twice.
+        return []
     handler = EVENT_HANDLERS.get(name)
     normalized_payloads: list[JsonObject] = (
         handler(payload, active_state, options) if handler is not None else []

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from maivn._internal.models import tool_card_id
 from maivn._internal.reporting.app_event_payloads import (
+    build_enrichment_payload,
     build_system_tool_chunk_payload,
     build_tool_event_payload,
 )
@@ -79,8 +80,10 @@ def handle_system_tool_start_event(
 def handle_system_tool_chunk_event(
     payload: JsonObject,
     state: NormalizedStreamState,
-    _options: NormalizationOptions,
+    options: NormalizationOptions,
 ) -> list[JsonObject]:
+    if clean_text(payload.get('stage')) == _CYCLE_STAGE:
+        return _cycle_marker(payload, options)
     tool_id = (
         clean_text(payload.get('assignment_id'))
         or clean_text(payload.get('tool_id'))
@@ -117,8 +120,16 @@ def handle_system_tool_complete_event(
         or clean_text(outcome.get('call_id'))
         or tool_name
     )
+    result = payload.get('result', outcome.get('result'))
+    if _already_finished(tool_id, state, with_result=result is not None):
+        return []
     duration_ms = _duration_ms(payload, outcome)
-    tool_type = state.started_system_tools.pop(tool_id, 'system')
+    tool_type = _remembered_tool_type(tool_id, state) or _finished_tool_type(
+        tool_id, tool_name, state, options
+    )
+    if result is None:
+        # A later echo of this call may still carry the result; it keeps this type.
+        state.reported_tool_ids.add(f'{_TYPE_KEY_PREFIX}{tool_id}\x00{tool_type}')
     agent_name = clean_text(payload.get('agent_name')) or options.default_agent_name
     swarm_name = clean_text(payload.get('swarm_name')) or options.default_swarm_name
     return [
@@ -126,11 +137,111 @@ def handle_system_tool_complete_event(
             tool_name=tool_name,
             tool_id=tool_id,
             status='completed',
-            result=payload.get('result', outcome.get('result')),
+            result=result,
             agent_name=agent_name,
             swarm_name=swarm_name,
             tool_type=tool_type,
             duration_ms=duration_ms,
+            **options.participant_kwargs(),
+        )
+    ]
+
+
+def _already_finished(
+    tool_id: str, state: NormalizedStreamState, *, with_result: bool = True
+) -> bool:
+    """Record a terminal event for ``tool_id``; True when it adds nothing new.
+
+    Finished calls share ``reported_tool_ids`` under their own prefixes so the
+    public state shape stays unchanged while an echoed or replayed outcome for
+    the same call is reported once. A completion that carries the call's result
+    is still reported after an earlier one that did not, so the result is never
+    lost; once a result-bearing (or error) outcome is out, later echoes are not.
+    """
+    finished = f'{_FINISHED_KEY_PREFIX}{tool_id}'
+    settled = f'{_SETTLED_KEY_PREFIX}{tool_id}'
+    if settled in state.reported_tool_ids:
+        return True
+    if finished in state.reported_tool_ids and not with_result:
+        return True
+    state.reported_tool_ids.add(finished)
+    if with_result:
+        state.reported_tool_ids.add(settled)
+    return False
+
+
+def _remembered_tool_type(tool_id: str, state: NormalizedStreamState) -> str | None:
+    prefix = f'{_TYPE_KEY_PREFIX}{tool_id}\x00'
+    for entry in state.reported_tool_ids:
+        if entry.startswith(prefix):
+            return entry[len(prefix) :]
+    return None
+
+
+_FINISHED_KEY_PREFIX = 'finished\x00'
+_SETTLED_KEY_PREFIX = 'settled\x00'
+_TYPE_KEY_PREFIX = 'type\x00'
+
+
+def _finished_tool_type(
+    tool_id: str,
+    tool_name: str,
+    state: NormalizedStreamState,
+    options: NormalizationOptions,
+) -> str:
+    """Resolve a finished tool's type from its start, then the scope's own tools.
+
+    ``system_tool_complete`` is wire taxonomy for every executed tool, so the
+    event name alone never makes a call a system tool. Only when neither the
+    observed start nor the scope's tool metadata knows the call does it fall
+    back to ``system``.
+    """
+    started_type = state.started_system_tools.pop(tool_id, None)
+    if started_type is not None:
+        return started_type
+    if options.tool_metadata_map:
+        metadata = options.tool_metadata_map.get(tool_id) or options.tool_metadata_map.get(
+            tool_name
+        )
+        if isinstance(metadata, dict):
+            metadata_type = clean_text(metadata.get('tool_type'))
+            if metadata_type is not None:
+                return metadata_type.lower()
+    return 'system'
+
+
+# MARK: Cycle Boundaries
+
+_CYCLE_STAGE = 'cycle'
+
+
+def _cycle_marker(payload: JsonObject, options: NormalizationOptions) -> list[JsonObject]:
+    """Project the server's per-turn cycle boundary as an enrichment milestone.
+
+    With ``max_cycles`` set the server marks each turn's start with a
+    ``system_tool_chunk`` carrying ``stage='cycle'``. It belongs to no tool, so
+    it surfaces as a ``cycle_started`` enrichment ("Cycle 2/3") whose counters
+    ride in ``reevaluate``.
+    """
+    phase = clean_text(payload.get('phase')) or 'cycle_started'
+    counters: JsonObject = {
+        key: value
+        for key in ('cycle', 'max_cycles', 'turn_index')
+        if isinstance(value := payload.get(key), int) and not isinstance(value, bool)
+    }
+    cycle = counters.get('cycle')
+    max_cycles = counters.get('max_cycles')
+    if cycle is None:
+        message = 'Cycle'
+    elif max_cycles is None:
+        message = f'Cycle {cycle}'
+    else:
+        message = f'Cycle {cycle}/{max_cycles}'
+    return [
+        build_enrichment_payload(
+            phase=phase,
+            message=message,
+            reevaluate=counters or None,
             **options.participant_kwargs(),
         )
     ]
@@ -162,7 +273,9 @@ def handle_system_tool_error_event(
         or clean_text(outcome.get('call_id'))
         or tool_name
     )
-    tool_type = state.started_system_tools.pop(tool_id, 'system')
+    if _already_finished(tool_id, state):
+        return []
+    tool_type = _finished_tool_type(tool_id, tool_name, state, options)
     agent_name = clean_text(payload.get('agent_name')) or options.default_agent_name
     swarm_name = clean_text(payload.get('swarm_name')) or options.default_swarm_name
     outcome_error = coerce_mapping(outcome.get('error'))

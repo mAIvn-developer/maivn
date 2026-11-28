@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import queue
 import re
@@ -231,6 +232,37 @@ def _response_result(response: object) -> JsonObject:
     return cast('JsonObject', result)
 
 
+_STDERR_TAIL_LINES = 20
+_STDERR_LINE_CHARS = 500
+_STDERR_SETTLE_SECONDS = 1.0
+_SECRET_ENV_NAME = re.compile(r'KEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|AUTH', re.IGNORECASE)
+_MIN_REDACTED_CHARS = 4
+
+logger = logging.getLogger('maivn.mcp')
+
+
+def _secret_values(server: MCPServer) -> list[str]:
+    """Return values to scrub from a server's logged stderr, longest first."""
+    values: set[str] = set()
+    for configured in (server.env, server.auto_setup.env if server.auto_setup else None):
+        values.update((configured or {}).values())
+    for key, value in _stdio_environment(server).items():
+        if key.upper() == 'MAIVN_API_KEY' or _SECRET_ENV_NAME.search(key):
+            values.add(value)
+    api_key = os.environ.get('MAIVN_API_KEY')
+    if api_key:
+        values.add(api_key)
+    return sorted(
+        (value for value in values if len(value) >= _MIN_REDACTED_CHARS), key=len, reverse=True
+    )
+
+
+def _redact(text: str, secrets: list[str]) -> str:
+    for secret in secrets:
+        text = text.replace(secret, '[REDACTED]')
+    return text
+
+
 class _StdioMCPRuntime(_MCPRuntimeBase):
     def __init__(self, server: MCPServer) -> None:
         super().__init__(server)
@@ -239,7 +271,7 @@ class _StdioMCPRuntime(_MCPRuntimeBase):
             [command, *args],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             text=True,
             encoding='utf-8',
             bufsize=1,
@@ -249,7 +281,47 @@ class _StdioMCPRuntime(_MCPRuntimeBase):
         self._responses: queue.Queue[str] = queue.Queue()
         self._reader = threading.Thread(target=self._drain_stdout, daemon=True)
         self._reader.start()
+        # Keep only a bounded tail of stderr: enough to explain a startup crash,
+        # never an unbounded buffer, and always drained so the child cannot block.
+        self._stderr_tail: deque[str] = deque(maxlen=_STDERR_TAIL_LINES)
+        self._stderr_reader = threading.Thread(target=self._drain_stderr, daemon=True)
+        self._stderr_reader.start()
         self._lock = threading.Lock()
+
+    def _drain_stderr(self) -> None:
+        stderr = self._process.stderr
+        if stderr is None:
+            return
+        for line in stderr:
+            self._stderr_tail.append(line.rstrip('\r\n')[:_STDERR_LINE_CHARS])
+
+    def _closed_error(self) -> RuntimeError:
+        """Describe a dead server with fixed text; its stderr tail goes only to the local log.
+
+        The raised text can become a tool outcome the platform and model see, so it
+        never carries the child's stderr, which may print secrets. The tail is logged
+        here at WARNING with the server's configured env values and other
+        secret-looking environment values redacted.
+        """
+        try:
+            code = self._process.wait(timeout=_STDERR_SETTLE_SECONDS)
+        except subprocess.TimeoutExpired:
+            code = None
+        self._stderr_reader.join(timeout=_STDERR_SETTLE_SECONDS)
+        name = self._server.name
+        message = f"MCP stdio server '{name}' closed unexpectedly"
+        if code is not None:
+            message += f' (exit code {code})'
+        tail = [line for line in list(self._stderr_tail) if line.strip()]
+        if tail:
+            message += '; see the local log for its stderr.'
+            logger.warning(
+                "MCP stdio server '%s' exited (exit code %s). Last stderr lines (redacted):\n%s",
+                name,
+                code,
+                _redact('\n'.join(tail), _secret_values(self._server)),
+            )
+        return RuntimeError(message)
 
     def _drain_stdout(self) -> None:
         stdout = self._process.stdout
@@ -272,8 +344,7 @@ class _StdioMCPRuntime(_MCPRuntimeBase):
                     message = f'MCP stdio request timed out: {method}'
                     raise TimeoutError(message) from exc
                 if not line:
-                    message = 'MCP stdio server closed unexpectedly'
-                    raise RuntimeError(message)
+                    raise self._closed_error()
                 try:
                     decoded: object = json.loads(line)
                 except json.JSONDecodeError:
@@ -292,8 +363,11 @@ class _StdioMCPRuntime(_MCPRuntimeBase):
         if stdin is None:
             message = 'MCP stdio server has no stdin'
             raise RuntimeError(message)
-        _ = stdin.write(json.dumps(payload, ensure_ascii=True) + '\n')
-        stdin.flush()
+        try:
+            _ = stdin.write(json.dumps(payload, ensure_ascii=True) + '\n')
+            stdin.flush()
+        except OSError as exc:  # BrokenPipeError, or EINVAL on Windows, once the child died.
+            raise self._closed_error() from exc
 
     def _timeout_seconds(self) -> float | None:
         return self._server.stdio_response_timeout_seconds

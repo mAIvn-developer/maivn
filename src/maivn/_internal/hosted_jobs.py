@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
+import time
 from typing import TYPE_CHECKING, Any
 
 from maivn_contracts.jobs import HostedJobOptions, HostedJobStatus
@@ -18,11 +20,46 @@ from maivn._internal.wire import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Mapping, Sequence
 
     from maivn._internal.models import RunOptions
     from maivn._internal.transport.http import HttpJsonClient
     from maivn.messages import SdkMessagesInput
+
+
+DEFAULT_JOB_POLL_INTERVAL_SECONDS = 2.0
+
+
+def _check_poll_interval(poll_interval: float) -> None:
+    if not poll_interval > 0:
+        message = 'poll_interval must be greater than 0 seconds'
+        raise ValueError(message)
+
+
+def _next_pause(session_id: str, deadline: float | None, poll_interval: float) -> float:
+    """Return the next sleep, or raise TimeoutError once the deadline has passed."""
+    if deadline is None:
+        return poll_interval
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        message = f'hosted job {session_id} was still running when the wait timed out'
+        raise TimeoutError(message)
+    return min(poll_interval, remaining)
+
+
+def _refuse_local_tools(tools: Sequence[object]) -> None:
+    if not tools:
+        return
+    names = [
+        str(getattr(tool, 'name', None) or getattr(tool, '__name__', type(tool).__name__))
+        for tool in tools
+    ]
+    message = (
+        f'hosted jobs cannot run SDK-local Python tools: {", ".join(names)}. A hosted job '
+        'runs on the platform without this process. Use a registered agent whose tools are '
+        'hosted (MCP or platform tools), or run the agent with invoke() instead.'
+    )
+    raise ValueError(message)
 
 
 class HostedJobsClient:
@@ -47,10 +84,13 @@ class HostedJobsClient:
         job: HostedJobOptions,
         options: RunOptions,
         private_data: Mapping[object, object] | None = None,
+        tools: Sequence[object] = (),
     ) -> HostedJobStatus:
         """Start immediately with all bounds and an exact options.max_expense_usd."""
         return run_blocking(
-            lambda: self.astart(messages, job=job, options=options, private_data=private_data)
+            lambda: self.astart(
+                messages, job=job, options=options, private_data=private_data, tools=tools
+            )
         )
 
     async def astart(
@@ -60,8 +100,14 @@ class HostedJobsClient:
         job: HostedJobOptions,
         options: RunOptions,
         private_data: Mapping[object, object] | None = None,
+        tools: Sequence[object] = (),
     ) -> HostedJobStatus:
-        """Start a bounded server job without transferring lifetime to this client."""
+        """Start a bounded server job without transferring lifetime to this client.
+
+        ``tools`` exists only to refuse SDK-local Python tools before anything is
+        sent: a hosted job runs without this process, so they could never run.
+        """
+        _refuse_local_tools(tools)
         if not options.thread_id:
             configured = self._default_thread_id() if self._default_thread_id is not None else None
             thread_id = (
@@ -100,6 +146,42 @@ class HostedJobsClient:
     async def aget(self, session_id: str) -> HostedJobStatus:
         """Read the durable shielded status without a local run handle."""
         return HostedJobStatus.model_validate(await self._http().get(self._path(session_id)))
+
+    def wait(
+        self,
+        session_id: str,
+        *,
+        timeout: float | None = None,
+        poll_interval: float = DEFAULT_JOB_POLL_INTERVAL_SECONDS,
+    ) -> HostedJobStatus:
+        """Poll :meth:`get` until the job leaves ``running``; return that final status.
+
+        Raises TimeoutError if ``timeout`` seconds pass first. Waiting never
+        cancels the job: it keeps running on the platform either way.
+        """
+        _check_poll_interval(poll_interval)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            status = self.get(session_id)
+            if status.state != 'running':
+                return status
+            time.sleep(_next_pause(session_id, deadline, poll_interval))
+
+    async def async_wait(
+        self,
+        session_id: str,
+        *,
+        timeout: float | None = None,
+        poll_interval: float = DEFAULT_JOB_POLL_INTERVAL_SECONDS,
+    ) -> HostedJobStatus:
+        """Asynchronously poll until the job leaves ``running``; see :meth:`wait`."""
+        _check_poll_interval(poll_interval)
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            status = await self.aget(session_id)
+            if status.state != 'running':
+                return status
+            await asyncio.sleep(_next_pause(session_id, deadline, poll_interval))
 
     def cancel(self, session_id: str) -> HostedJobStatus:
         """Request durable cancellation; it cannot undo in-flight external effects."""

@@ -22,6 +22,7 @@ from maivn._internal.decisions.flow_models import (
     DecisionQuestion,
     DecisionStreamEvent,
 )
+from maivn._internal.decisions.gates import DecisionGate, blocking_gate, check_choices, gate_values
 from maivn._internal.decisions.models import DecisionRequest, DecisionResult
 from maivn._internal.models import RunOptions
 from maivn._internal.scope.options import response_with_thread_id
@@ -41,7 +42,7 @@ class DecisionStage:
     client: DecisionClient
     questions: Mapping[str, DecisionQuestion]
     at: str
-    require: Mapping[str, str]
+    require: DecisionGate | None
     max_concurrency: int
     native_batch: bool = False
 
@@ -98,6 +99,7 @@ async def run_stage(
 ) -> Mapping[str, DecisionResult]:
     """Resolve every factory and gate before dispatching any platform decision call."""
     requests: list[tuple[str, DecisionRequest]] = []
+    required_values = gate_values(stage.require)
     for name, declaration in stage.questions.items():
         isolated = context(snapshot.input, snapshot.output, snapshot.decisions)
         produced = cast('object', declaration(isolated) if callable(declaration) else declaration)
@@ -105,10 +107,8 @@ async def run_stage(
             message = 'Decision factories must return a DecisionRequest'
             raise TypeError(message)
         request = DecisionRequest.model_validate(produced)
-        required = stage.require.get(name)
-        if required is not None and required not in {choice.key for choice in request.choices}:
-            message = 'Required decision value is not a declared choice'
-            raise ValueError(message)
+        if name in required_values:
+            check_choices(name, required_values[name], request)
         requests.append((name, request))
     semaphore = asyncio.Semaphore(stage.max_concurrency)
 
@@ -162,14 +162,9 @@ def _stage_units(
     return units
 
 
-def rejected(stage: DecisionStage, answers: Mapping[str, DecisionResult]) -> bool:
-    """Only accepted primary answers can authorize skipping the invocation."""
-    return any(
-        answers[name].source == 'primary'
-        and answers[name].primary.status == 'accepted'
-        and answers[name].value != value
-        for name, value in stage.require.items()
-    )
+def rejected(stage: DecisionStage, answers: Mapping[str, DecisionResult]) -> DecisionGate | None:
+    """Return the definitely-false gate part; only accepted primary answers can skip."""
+    return blocking_gate(stage.require, answers)
 
 
 def _method(scope: object, name: str) -> Callable[..., object]:
@@ -196,8 +191,11 @@ async def execute(  # noqa: PLR0913 - frozen plan execution parameters.
         if stage.at != 'before':
             continue
         records[stage.name] = await run_stage(stage, context(original, None, records), operations)
-        if rejected(stage, records[stage.name]):
-            return DecisionInvocationResult('skipped', None, immutable_results(records), stage.name)
+        blocked = rejected(stage, records[stage.name])
+        if blocked is not None:
+            return DecisionInvocationResult(
+                'skipped', None, immutable_results(records), stage.name, blocked
+            )
     invocation_input = mapper(context(original, None, records)) if mapper else deepcopy(original)
     invoke = cast('Callable[..., Awaitable[InvokeResponse]]', _method(scope, 'ainvoke'))
     async with operations:
@@ -240,9 +238,10 @@ async def stream_execute(  # noqa: PLR0913 - same plan parameters as invoke.
         yield _lifecycle('decision.stage.started', stage)
         records[stage.name] = await run_stage(stage, context(original, None, records), operations)
         yield _lifecycle('decision.stage.completed', stage)
-        if rejected(stage, records[stage.name]):
+        blocked = rejected(stage, records[stage.name])
+        if blocked is not None:
             outcome = DecisionInvocationResult(
-                'skipped', None, immutable_results(records), stage.name
+                'skipped', None, immutable_results(records), stage.name, blocked
             )
             yield _lifecycle('decision.plan.completed', outcome=outcome)
             return

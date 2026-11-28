@@ -62,6 +62,7 @@ class ScopeDefaults:
     resolve_system_tools: Callable[..., SystemToolsConfig]
     timeout: float | None = None
     max_cycles: int | None = None
+    display_name: str | None = None
 
     def options(  # noqa: PLR0913 - mirrors existing public run overrides without changing them.
         self,
@@ -99,4 +100,5 @@ class ScopeDefaults:
             max_cycles=max_cycles,
             default_max_cycles=self.max_cycles,
             origin=origin,
+            display_name=self.display_name,
         )

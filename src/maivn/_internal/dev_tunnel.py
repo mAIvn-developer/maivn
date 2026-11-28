@@ -7,6 +7,7 @@ POST paths can reach the local mAIvn API; its signature checks stay authoritativ
 from __future__ import annotations
 
 import http.client
+import ipaddress
 import os
 import re
 import subprocess
@@ -18,6 +19,7 @@ from queue import Empty, Queue
 from tempfile import TemporaryDirectory
 from threading import BoundedSemaphore, Thread
 from typing import TYPE_CHECKING, cast
+from urllib.parse import urlsplit
 
 from maivn._internal.cloudflared_install import find_cloudflared
 from maivn._internal.config import LOCAL_BASE_URL
@@ -197,18 +199,61 @@ class _ReceiverHandler(BaseHTTPRequestHandler):
         """Suppress access/error logs so provider bodies and tokens cannot leak."""
 
 
+def _require_connection_ids(connection_ids: Sequence[str]) -> None:
+    if not connection_ids or any(not _CONNECTION_ID.fullmatch(item) for item in connection_ids):
+        message = (
+            'Provide connection IDs of 1-200 characters, starting with an ASCII letter '
+            'or digit and containing only ASCII letters, digits, ., _, : and -.'
+        )
+        raise ValueError(message)
+
+
+def hosted_receiver_urls(base_url: str, connection_ids: Sequence[str]) -> list[str] | None:
+    """Return a remote platform's own receiver URLs, or None for one on this machine.
+
+    A hosted platform's receiver is already public and verifies provider
+    signatures itself, and ``maivn serve`` pointed at that platform claims the
+    fires it admits. So a hosted account needs no tunnel: its connections'
+    callback URLs are on the platform's own origin. Only a platform on this
+    machine (a loopback origin) needs the temporary tunnel.
+
+    Raises ``ValueError`` for an unusable connection ID or origin, including
+    plain HTTP to another machine.
+    """
+    _require_connection_ids(connection_ids)
+    parsed = urlsplit(base_url.strip())
+    hostname = parsed.hostname or ''
+    try:
+        loopback = ipaddress.ip_address(hostname).is_loopback
+    except ValueError:
+        loopback = hostname == 'localhost'
+    if loopback:
+        return None
+    if (
+        parsed.scheme != 'https'
+        or not hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in {'', '/'}
+        or parsed.query
+        or parsed.fragment
+    ):
+        message = (
+            'A platform on another machine must be a plain HTTPS origin such as '
+            'https://api.maivn.io; dev-tunnel only tunnels to a platform on this machine.'
+        )
+        raise ValueError(message)
+    origin = f'https://{parsed.netloc}'
+    return [f'{origin}/v1/connections/{item}/events' for item in sorted(set(connection_ids))]
+
+
 class ReceiverProxy:
     """Own a loopback-only listener exposing selected connection receiver paths."""
 
     def __init__(
         self, connection_ids: Sequence[str], *, upstream_port: int = LOCAL_API_PORT
     ) -> None:
-        if not connection_ids or any(not _CONNECTION_ID.fullmatch(item) for item in connection_ids):
-            message = (
-                'Provide connection IDs of 1-200 characters, starting with an ASCII letter '
-                'or digit and containing only ASCII letters, digits, ., _, : and -.'
-            )
-            raise ValueError(message)
+        _require_connection_ids(connection_ids)
         if not 1 <= upstream_port <= _MAX_PORT:
             message = 'The local API port must be between 1 and 65535.'
             raise ValueError(message)

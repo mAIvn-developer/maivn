@@ -6,11 +6,14 @@ Split out of client.py, which re-exports the names other modules import from it.
 from __future__ import annotations
 
 import asyncio
+import copy
 import itertools
 import logging
 import time
 from collections.abc import Mapping
 from datetime import datetime, timezone
+from http import HTTPStatus
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
 
 from maivn_contracts.runtime import (
@@ -35,6 +38,7 @@ from maivn._internal.compat.decorators import (
 )
 from maivn._internal.decisions.session import current_tool_session
 from maivn._internal.error_diagnostics import attach_error_diagnostics, diagnostic_facts
+from maivn._internal.errors import MaivnHTTPError
 from maivn._internal.models import (
     JsonObject,
     RunOptions,
@@ -72,6 +76,15 @@ if TYPE_CHECKING:
 
 # Logged under client.py's name so log records and filters keep working unchanged.
 logger = logging.getLogger('maivn._internal.client')
+
+# Rejections of a tool-result post that only mean "the run no longer waits for
+# this result" (the run ended, or the call was already resolved by a timeout).
+_LATE_TOOL_RESULT_REJECTIONS = frozenset(
+    {
+        (HTTPStatus.CONFLICT, 'invoke_not_running'),
+        (HTTPStatus.NOT_FOUND, 'unknown_tool_call'),
+    }
+)
 _ORCHESTRATOR_ASSISTANT_ID = 'orchestrator_agent'
 
 
@@ -340,14 +353,30 @@ async def stream_with_local_tools(  # noqa: C901, PLR0913, PLR0915 - coordinated
                 round((time.perf_counter() - started) * 1000),
             )
             return
-        await tool_http.post(
-            TOOL_RESULT_BATCH_PATH.format(session_id=session_id),
-            {
-                'outcomes': [
-                    outcome.model_dump(mode='json', exclude_none=True) for outcome in outcomes
-                ]
-            },
-        )
+        try:
+            await tool_http.post(
+                TOOL_RESULT_BATCH_PATH.format(session_id=session_id),
+                {
+                    'outcomes': [
+                        outcome.model_dump(mode='json', exclude_none=True) for outcome in outcomes
+                    ]
+                },
+            )
+        except MaivnHTTPError as exc:
+            if (exc.status_code, exc.code) not in _LATE_TOOL_RESULT_REJECTIONS:
+                raise
+            # The run moved on without this result (usually the tool outran
+            # tool_execution_timeout); it still finishes server-side, so keep
+            # reading the stream rather than losing the answer.
+            logger.warning(
+                'SDK tool result arrived after the run stopped waiting for it and was '
+                'discarded: session_id=%s code=%s outcome_count=%d. The tool likely '
+                'outran tool_execution_timeout; the run continues without it.',
+                session_id,
+                exc.code,
+                len(outcomes),
+            )
+            return
         logger.debug(
             'Submitted SDK tool result batch: session_id=%s task_count=%d '
             'outcome_count=%d duration_ms=%d',
@@ -603,6 +632,35 @@ def hydrated_client_event(
     return event.model_copy(update=update)
 
 
+# The arguments of a privileged call awaiting approval, which the platform adds to this
+# process's own copy of the `interrupt_required` frame and to no other surface (owner
+# ruling 2026-11-27; the platform spells the same name in
+# `maivn_data_plane.invoke.private_egress`). Private values arrive as placeholders. The
+# approval resolver takes them off the frame before any other reader sees it.
+SDK_APPROVAL_ARGUMENTS_KEY = 'sdk_approval_arguments'
+
+
+def _without_sdk_approval_arguments(
+    event: StreamEvent,
+) -> tuple[StreamEvent, dict[str, object] | None]:
+    """Return the frame without its SDK-only approval arguments, and those arguments.
+
+    ``None`` means the platform delivered none, as an older platform never does.
+    """
+    raw_payload = event.data.get('payload')
+    if not isinstance(raw_payload, dict):
+        return event, None
+    payload = cast('dict[str, object]', raw_payload)
+    if SDK_APPROVAL_ARGUMENTS_KEY not in payload:
+        return event, None
+    visible = {key: value for key, value in payload.items() if key != SDK_APPROVAL_ARGUMENTS_KEY}
+    delivered = payload[SDK_APPROVAL_ARGUMENTS_KEY]
+    stripped = event.model_copy(update={'data': {**event.data, 'payload': visible}})
+    if not isinstance(delivered, dict):
+        return stripped, None
+    return stripped, cast('dict[str, object]', delivered)
+
+
 async def resolve_canonical_tool_interrupts(
     events: AsyncIterator[StreamEvent],
     *,
@@ -613,7 +671,8 @@ async def resolve_canonical_tool_interrupts(
 ) -> AsyncIterator[StreamEvent]:
     """Resolve canonical tool-argument checkpoints while retaining the invoke stream."""
     try:
-        async for event in events:
+        async for arrived in events:
+            event, approval_arguments = _without_sdk_approval_arguments(arrived)
             yield event
             interrupt = _canonical_interrupt(event, kind='tool_argument')
             if interrupt is None or (options.origin or '').casefold() == 'studio':
@@ -645,8 +704,13 @@ async def resolve_canonical_tool_interrupts(
                     or not callable(handler)
                 ):
                     continue
+                raw_call = interrupt.get('tool_call')
                 try:
-                    approval_call = ToolCall.model_validate(interrupt.get('tool_call'))
+                    approval_call = ToolCall.model_validate(
+                        {**cast('Mapping[str, object]', raw_call), 'arguments': approval_arguments}
+                        if approval_arguments is not None and isinstance(raw_call, Mapping)
+                        else raw_call
+                    )
                 except ValidationError:
                     continue
                 if (
@@ -674,9 +738,22 @@ async def resolve_canonical_tool_interrupts(
                 prompt_override=(
                     'Approve this privileged tool invocation?' if approval else question
                 ),
+                handler_context=(
+                    {
+                        'tool_name': approval_call.spec_ref.tool_id,
+                        # A read-only deep copy: the handler cannot change what is
+                        # approved or executed.
+                        'arguments': MappingProxyType(copy.deepcopy(approval_call.arguments)),
+                        'call_id': approval_call.call_id,
+                    }
+                    if approval_call is not None
+                    else None
+                ),
             )
             if approval_call is not None and answer is True and tool_runtime is not None:
-                tool_runtime.record_tool_approval(approval_call)
+                tool_runtime.record_tool_approval(
+                    approval_call, arguments_delivered=approval_arguments is not None
+                )
             await client.asubmit_interrupt_response(
                 cast('str', thread_id),
                 cast('str', checkpoint_id),
@@ -689,6 +766,7 @@ async def resolve_canonical_tool_interrupts(
 
 
 __all__ = [
+    'SDK_APPROVAL_ARGUMENTS_KEY',
     '_caller_named_private_values',
     '_canonical_interrupt',
     '_interrupt_dependency_for',

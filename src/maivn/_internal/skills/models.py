@@ -63,6 +63,14 @@ class Skill(BaseModel):
     set_path: tuple[StrictStr, ...] | None = Field(default=None, min_length=1, max_length=16)
 
 
+class SkillDeleteResponse(BaseModel):
+    """Platform acknowledgement that a first-class skill was deleted."""
+
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    success: StrictBool
+
+
 class SkillSet(BaseModel):
     """SDK-owned model for authoring and receiving skill-set trees.
 

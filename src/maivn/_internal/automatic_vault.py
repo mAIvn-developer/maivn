@@ -107,7 +107,10 @@ class AutomaticVault:
         except Exception:  # noqa: BLE001 - sanitize untrusted provider/native errors.
             message = (
                 'Unable to verify vault account identity. '
-                'Check your API key and network connection.'
+                'Check your API key and network connection. '
+                'In offline tests (for example with httpx.MockTransport), pass '
+                'private_data_store=InMemoryPrivateDataStore() to Client so the SDK does not '
+                'open the local vault.'
             )
             raise VaultSetupError(message) from None
         try:

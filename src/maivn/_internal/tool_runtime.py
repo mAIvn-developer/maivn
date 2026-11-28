@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
 import json
 import logging
@@ -27,6 +28,7 @@ from maivn._internal.compat.decorators import (
     INTERRUPT_DEPENDENCIES_ATTR,
     PRIVATE_DATA_DEPENDENCIES_ATTR,
     TOOL_DEPENDENCIES_ATTR,
+    AgentDependency,
     InterruptDependency,
     PrivateDataDependency,
     ToolDependency,
@@ -261,15 +263,66 @@ class LocalToolRuntime:
         return tool
 
     @staticmethod
-    def _approval_key(tool_call: ToolCall) -> str:
-        return json.dumps(
-            [tool_call.call_id, tool_call.spec_ref.model_dump(), tool_call.lineage.model_dump()],
-            sort_keys=True,
+    def _approval_key(tool_call: ToolCall, *, bind_arguments: bool = True) -> str:
+        # Consent covers exactly the call the human was shown: with arguments
+        # bound, the same call id with other arguments is not approved.
+        identity: list[object] = [
+            tool_call.call_id,
+            tool_call.spec_ref.model_dump(),
+            tool_call.lineage.model_dump(),
+        ]
+        if bind_arguments:
+            identity.append(
+                hashlib.sha256(
+                    json.dumps(tool_call.arguments, sort_keys=True, default=str).encode('utf-8')
+                ).hexdigest()
+            )
+        return json.dumps(identity, sort_keys=True)
+
+    def record_tool_approval(
+        self, tool_call: ToolCall, *, arguments_delivered: bool = False
+    ) -> None:
+        """Record this stream's local human consent before submitting its response.
+
+        ``arguments_delivered`` says the platform handed this process the call's real
+        arguments (its SDK-only approval arguments). Consent is bound to the arguments
+        the approval request carried, except in the cases
+        ``_approval_arguments_filled_later`` names.
+        """
+        self._tool_approvals.add(
+            self._approval_key(
+                tool_call,
+                bind_arguments=not self._approval_arguments_filled_later(
+                    tool_call, arguments_delivered=arguments_delivered
+                ),
+            )
         )
 
-    def record_tool_approval(self, tool_call: ToolCall) -> None:
-        """Record this stream's local human consent before submitting its response."""
-        self._tool_approvals.add(self._approval_key(tool_call))
+    def _approval_arguments_filled_later(
+        self, tool_call: ToolCall, *, arguments_delivered: bool
+    ) -> bool:
+        """Whether this approval was shown a call whose arguments the platform binds itself.
+
+        These match by call identity; the platform's own grant is bound to the complete
+        call. Every other approval, including one for a tool without parameters, is
+        bound to the exact arguments.
+
+        - A deferred-interrupt placeholder: an interrupt argument the server fills in
+          after approval.
+        - A tool with an agent dependency: the server binds the delegated agent's result
+          into the call after approval, so the executed arguments differ by design.
+        - Only from a platform that does not deliver approval arguments (no SDK-only
+          arguments on the interrupt): its approval surface strips the argument values
+          of a tool that declares parameters, so there is nothing to bind to.
+        """
+        if self.is_deferred_call(tool_call):
+            return True
+        tool = self.metadata_for_call(tool_call)
+        if tool is not None and _has_agent_dependency(tool):
+            return True
+        if arguments_delivered or tool_call.arguments:
+            return False
+        return tool is not None and _declares_model_arguments(tool)
 
     def is_deferred_call(self, tool_call: ToolCall) -> bool:
         """Identify an interrupt placeholder whose arguments the server must bind."""
@@ -315,9 +368,14 @@ class LocalToolRuntime:
                 on_completed(tool_call, outcome)
             return outcome
         labels = registration_safety_labels(tool.metadata)
-        approval_key = self._approval_key(tool_call)
-        locally_approved = labels.approval_policy == 'ask' and approval_key in self._tool_approvals
-        self._tool_approvals.discard(approval_key)
+        approval_keys = {
+            self._approval_key(tool_call),
+            self._approval_key(tool_call, bind_arguments=False),
+        }
+        locally_approved = labels.approval_policy == 'ask' and bool(
+            approval_keys & self._tool_approvals
+        )
+        self._tool_approvals.difference_update(approval_keys)
         denied = (
             labels.requires_approval and labels.approval_policy != 'allow' and not locally_approved
         )
@@ -967,6 +1025,30 @@ def _is_model_constructor(tool: ToolMetadata) -> bool:
     return isinstance(tool.target, type) and issubclass(tool.target, BaseModel)
 
 
+def _declares_model_arguments(tool: ToolMetadata) -> bool:
+    properties = tool.input_schema.get('properties')
+    if isinstance(properties, Mapping) and properties:
+        return True
+    target = tool.target
+    if isinstance(target, type) and issubclass(target, BaseModel):
+        return bool(target.model_fields)
+    try:
+        parameters = inspect.signature(cast('Callable[..., object]', target)).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        parameter.kind not in (inspect.Parameter.VAR_POSITIONAL, inspect.Parameter.VAR_KEYWORD)
+        for parameter in parameters
+    )
+
+
+def _has_agent_dependency(tool: ToolMetadata) -> bool:
+    return any(
+        isinstance(dependency, AgentDependency)
+        for dependency in _metadata_list(tool.target, TOOL_DEPENDENCIES_ATTR)
+    )
+
+
 def _has_missing_interrupt_argument(
     tool: ToolMetadata,
     supplied: Mapping[str, object],
@@ -982,8 +1064,13 @@ async def collect_interrupt_value(
     *,
     tool_name: str,
     prompt_override: str | None = None,
+    handler_context: Mapping[str, object] | None = None,
 ) -> object:
     """Ask the human for this argument, on the machine the human is sitting at.
+
+    ``handler_context`` (for tool approvals: ``tool_name``, ``arguments`` and
+    ``call_id``) is passed as keywords to an ``input_handler`` that declares
+    them, or accepts ``**kwargs``; a prompt-only handler is called as before.
 
     An interrupt argument is the one kind of dependency the server structurally cannot
     resolve: its input_handler is the developer's own callable, running in the developer's
@@ -1014,10 +1101,32 @@ async def collect_interrupt_value(
         )
     else:
         handler = dependency.input_handler
-        value = await asyncio.to_thread(handler, prompt)
+        extra = _accepted_keywords(handler, handler_context or {})
+        value = await asyncio.to_thread(handler, prompt, **extra)
     if inspect.isawaitable(value):
         value = await cast('Awaitable[object]', value)
     return typed_interrupt_answer(value, dependency.input_type)
+
+
+def _accepted_keywords(
+    handler: Callable[..., object], context: Mapping[str, object]
+) -> dict[str, object]:
+    """Return the ``context`` entries ``handler`` can take as keywords."""
+    if not context:
+        return {}
+    try:
+        parameters = inspect.signature(handler).parameters.values()
+    except (TypeError, ValueError):
+        return {}
+    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters):
+        return dict(context)
+    named = {
+        parameter.name
+        for parameter in parameters
+        if parameter.kind
+        in {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}
+    }
+    return {key: value for key, value in context.items() if key in named}
 
 
 def _validation_summary(exc: ValidationError) -> str:

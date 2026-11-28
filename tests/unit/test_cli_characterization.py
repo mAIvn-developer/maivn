@@ -545,6 +545,7 @@ def tool_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv('HOME', str(home))
     monkeypatch.setenv('USERPROFILE', str(home))
     monkeypatch.setenv('PATH', str(tmp_path / 'empty-path'))
+    monkeypatch.delenv('MAIVN_BASE_URL', raising=False)
     monkeypatch.setattr(platform, 'system', lambda: 'Linux')
     monkeypatch.setattr(platform, 'machine', lambda: 'x86_64')
     return home
@@ -635,7 +636,8 @@ def test_dev_tunnel_refuses_install_combined_with_exposure(
     assert _run(monkeypatch, 'dev-tunnel', '--install', '--connection-id', 'conn-a') == EXIT_USAGE
     assert capsys.readouterr() == (
         '',
-        'usage: maivn dev-tunnel [-h] [--connection-id CONNECTION_ID] [--install]\n'
+        'usage: maivn dev-tunnel [-h] [--connection-id CONNECTION_ID]\n'
+        '                        [--base-url BASE_URL] [--install]\n'
         'maivn dev-tunnel: error: Install separately, then start with --connection-id.\n',
     )
 

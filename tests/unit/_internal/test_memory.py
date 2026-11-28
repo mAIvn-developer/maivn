@@ -20,6 +20,7 @@ from maivn import (
     MemorySkillCreate,
     MemorySkillStep,
     MemorySkillUpdate,
+    MemoryUserDeleteResponse,
 )
 
 JsonObject: TypeAlias = dict[str, Any]
@@ -334,3 +335,27 @@ def _insight_create_payload() -> JsonObject:
         'half_life_days': 14,
         'context_signature': 'renewal-context',
     }
+
+
+def test_delete_user_permanently_erases_one_customers_memory_and_returns_counts() -> None:
+    """`client.memory.delete_user` calls the erase route and types the counts."""
+    calls: list[tuple[str, str]] = []
+    counts = {
+        'user_id': 'dana lee/1',
+        'insights_deleted': 2,
+        'graph_assertions_deleted': 5,
+        'skills_deleted': 1,
+        'enrichment_receipts_deleted': 3,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append((request.method, request.url.raw_path.decode('ascii')))
+        return httpx.Response(HTTPStatus.OK, json=counts)
+
+    client = _client(handler)
+    response = client.memory.delete_user('dana lee/1')
+    assert isinstance(response, MemoryUserDeleteResponse)
+    assert response.model_dump() == counts
+    assert calls == [('DELETE', '/v1/memory/users/dana%20lee%2F1')]
+    with pytest.raises(ValueError, match='user_id'):
+        client.memory.delete_user('')

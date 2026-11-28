@@ -140,6 +140,31 @@ logger = logging.getLogger(__name__)
 _STREAM_CANCEL_TIMEOUT_SECONDS = 2.0
 
 
+_REDACTION_UNAVAILABLE_HINT = (
+    'redaction previews are unavailable on this mAIvn deployment. This is deployment '
+    'configuration, not a problem with your request: the private-data vault is off, the '
+    "tenant's encryption keys are missing, or key custody is set to 'ordinary'. Ask the "
+    'platform operator to enable the vault with tenant keys and non-ordinary custody.'
+)
+
+
+async def _redaction_post(http: HttpJsonClient, path: str, body: JsonObject) -> JsonObject:
+    """POST to a redaction-preview endpoint, explaining a bare 503 as deployment config."""
+    try:
+        return await http.post(path, body)
+    except MaivnHTTPError as exc:
+        if exc.status_code != HTTPStatus.SERVICE_UNAVAILABLE or exc.code is not None:
+            raise
+        raise MaivnHTTPError(
+            status_code=exc.status_code,
+            reason=f'{exc.reason} - {_REDACTION_UNAVAILABLE_HINT}',
+            code=exc.code,
+            detail=exc.detail,
+            fields=exc.fields,
+            retry_after=exc.retry_after,
+        ) from exc
+
+
 class Client:
     """HTTP client for the v2 mAIvn API surface."""
 
@@ -214,7 +239,8 @@ class Client:
             }
         )
         return RedactionPreviewResponse.model_validate(
-            await self._http(timeout_seconds=timeout_seconds).post(
+            await _redaction_post(
+                self._http(timeout_seconds=timeout_seconds),
                 '/v1/redaction-previews',
                 request.model_dump(mode='json', exclude_none=True),
             ),
@@ -258,7 +284,8 @@ class Client:
             }
         )
         return RedactionPreviewResponse.model_validate(
-            await self._http(timeout_seconds=timeout_seconds).post(
+            await _redaction_post(
+                self._http(timeout_seconds=timeout_seconds),
                 '/v1/redaction-previews/review',
                 request.model_dump(mode='json', exclude_none=True),
             ),
@@ -291,7 +318,8 @@ class Client:
             }
         )
         return RedactionPreviewResponse.model_validate(
-            await self._http(timeout_seconds=timeout_seconds).post(
+            await _redaction_post(
+                self._http(timeout_seconds=timeout_seconds),
                 '/v1/redaction-previews/approve',
                 request.model_dump(mode='json'),
             ),

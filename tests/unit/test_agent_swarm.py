@@ -2711,6 +2711,10 @@ def test_an_explicit_agent_id_is_the_identity_runs_and_skills_share() -> None:
     assert cast('dict[str, object]', invoke_bodies[0]['run_config'])['agent_id'] == (
         'agent-renewal-7'
     )
+    # Traces label the run by the agent's name, with the id alongside.
+    assert cast('dict[str, object]', invoke_bodies[0]['run_config'])['agent_name'] == (
+        'Renewal agent'
+    )
     assert cast('dict[str, object]', invoke_bodies[1]['run_config'])['swarm_id'] == (
         'swarm-renewal-7'
     )

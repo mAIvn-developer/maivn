@@ -161,4 +161,18 @@ async def memory_enrichments(api: FakeApi) -> None:
     await api.client().memory.enrichments.alist('ses_1')
 
 
-DRIVERS = (memory_skills, memory_insights, memory_enrichments)
+async def memory_user_erasure(api: FakeApi) -> None:
+    """Permanently delete one end user's memory and read the counts."""
+    counts = {
+        'user_id': 'cust_1',
+        'insights_deleted': 2,
+        'graph_assertions_deleted': 5,
+        'skills_deleted': 1,
+        'enrichment_receipts_deleted': 3,
+    }
+    api.answer('DELETE', '/v1/memory/users/cust_1', Reply(json=counts))
+
+    await api.client().memory.adelete_user('cust_1')
+
+
+DRIVERS = (memory_skills, memory_insights, memory_enrichments, memory_user_erasure)

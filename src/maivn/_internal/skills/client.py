@@ -11,7 +11,14 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr
 
 from maivn._internal.api.async_stream import run_blocking
 from maivn._internal.errors import MaivnHTTPError, MaivnSDKError
-from maivn._internal.skills.models import JsonObject, Skill, SkillScopeRequest, SkillSet, SkillStep
+from maivn._internal.skills.models import (
+    JsonObject,
+    Skill,
+    SkillDeleteResponse,
+    SkillScopeRequest,
+    SkillSet,
+    SkillStep,
+)
 from maivn._internal.wire import (
     SKILL_PATH,
     SKILL_SET_CHILD_SET_PATH,
@@ -255,6 +262,22 @@ class SkillsClient:
         """Fetch one first-class skill asynchronously."""
         path = SKILL_PATH.format(skill_id=skill_id)
         return Skill.model_validate(await self._get_http().get(path))
+
+    def delete(self, skill_id: str) -> SkillDeleteResponse:
+        """Delete one first-class skill by its ``Skill.memory_id``.
+
+        This is the delete for skills made with ``skills.create`` or
+        ``Agent.add_skill``. Learned skill memories (``memory.skills``) are a
+        separate store with their own ``memory.skills.delete``. An unknown id raises
+        ``MaivnHTTPError`` (404 ``unknown_skill``); so does a read-only platform (503).
+        Skill sets that listed the skill keep its id; ``skill_sets.get`` skips it.
+        """
+        return run_blocking(lambda: self.adelete(skill_id))
+
+    async def adelete(self, skill_id: str) -> SkillDeleteResponse:
+        """Delete one first-class skill asynchronously."""
+        path = SKILL_PATH.format(skill_id=skill_id)
+        return SkillDeleteResponse.model_validate(await self._get_http().delete(path))
 
     def register_skill_set_tree(self, skill_set: SkillSet) -> SkillSet:
         """Register a whole skill-set tree through first-class skill routes."""

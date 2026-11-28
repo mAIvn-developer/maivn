@@ -25,6 +25,7 @@ if TYPE_CHECKING:
     from maivn._internal.compat.interrupts import FollowupQuestionsConfig
     from maivn._internal.decisions.flow import DecisionInvocationBuilder
     from maivn._internal.decisions.flow_models import DecisionQuestion
+    from maivn._internal.decisions.gates import DecisionRequirement
     from maivn._internal.decisions.runtime import DecisionClient
     from maivn._internal.models import InvokeResponse, JsonObject, StreamEvent
     from maivn._internal.scope.agent import Agent
@@ -46,7 +47,7 @@ class FollowupInvocationBuilder:
         client: DecisionClient,
         questions: Mapping[str, DecisionQuestion],
         at: Literal['before', 'after'] = 'before',
-        require: Mapping[str, str] | None = None,
+        require: DecisionRequirement | None = None,
         max_concurrency: int = 4,
         native_batch: bool = False,
     ) -> DecisionInvocationBuilder:

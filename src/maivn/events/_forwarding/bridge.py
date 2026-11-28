@@ -311,6 +311,11 @@ async def _forward_tool_event(
         swarm_name=tool.swarm_name,
         tool_type=normalized_type,
     )
+    if normalized_status == 'completed' and tool.result is not None:
+        # Frontends read tool results from ``system_tool_complete``. Before 3.1 the
+        # server's echo of a local tool's outcome reached them that way because it
+        # was typed ``system``; now it keeps its real type, so send the result too.
+        await bridge.emit_system_tool_complete(tool_id=tool.tool_id, result=tool.result)
     if normalized_status in _TERMINAL_TOOL_STATUSES:
         clear_tool_state(state, tool.tool_id)
 

@@ -89,7 +89,7 @@ def test_events_builder_projects_every_event_payload_shape() -> None:
         {'category': 'custom'},
         {'payload': {'content': 'done', 'session_id': 'ses-1'}, 'category': 'final'},
     ]
-    assert scope.calls == [(('hi',), {'verbose': True})]
+    assert scope.calls == [(('hi',), {})]
 
 
 def test_assignment_without_session_id_keeps_the_payload_alone() -> None:
@@ -128,9 +128,30 @@ def test_events_builder_filters_on_any_event_category() -> None:
 def test_events_builder_respects_an_explicit_verbose_and_auto_verbose_off() -> None:
     """``verbose`` is only added when auto_verbose is on and the caller did not pass it."""
     scope = _SyncScope([_FINAL])
-    _ = list(EventInvocationBuilder(scope).stream(verbose=False))
+    _ = list(EventInvocationBuilder(scope, auto_verbose=True).stream(verbose=False))
     _ = list(EventInvocationBuilder(scope, auto_verbose=False).stream())
-    assert scope.calls == [((), {'verbose': False}), ((), {})]
+    _ = list(EventInvocationBuilder(scope, auto_verbose=True).stream())
+    assert scope.calls == [((), {'verbose': False}), ((), {}), ((), {'verbose': True})]
+
+
+def test_events_builder_does_not_print_by_default() -> None:
+    """``events()`` is for programmatic consumption: no verbose output unless asked."""
+    scope = _SyncScope([_FINAL])
+    _ = list(EventInvocationBuilder(scope).stream())
+    assert scope.calls == [((), {})]
+
+
+def test_scope_events_wrappers_default_auto_verbose_off() -> None:
+    """``Agent.events``, ``Swarm.events`` and decision ``events`` default to quiet."""
+    import inspect  # noqa: PLC0415 - only this signature check needs it.
+
+    from maivn import Agent, Swarm  # noqa: PLC0415 - keep the module's imports minimal.
+    from maivn._internal.decisions.flow import (  # noqa: PLC0415
+        DecisionInvocationBuilder,
+    )
+
+    for method in (Agent.events, Swarm.events, DecisionInvocationBuilder.events):
+        assert inspect.signature(method).parameters['auto_verbose'].default is False
 
 
 def test_events_builder_invoke_projects_the_final_event() -> None:
@@ -159,7 +180,7 @@ def test_events_builder_async_stream_routes_and_closes() -> None:
     response = asyncio.run(builder.ainvoke('q'))
     assert response.response == 'done'
     assert received == [{'category': 'progress'}]
-    assert scope.calls == [(('q',), {'verbose': True})]
+    assert scope.calls == [(('q',), {})]
     assert scope.closed is True
 
 
@@ -187,7 +208,7 @@ def test_events_builder_async_falls_back_to_the_sync_stream() -> None:
         return [event.position async for event in builder.astream('q')]
 
     assert asyncio.run(collect()) == [1, 9]
-    assert scope.calls == [(('q',), {'verbose': True})]
+    assert scope.calls == [(('q',), {})]
     assert [payload['category'] for payload in received] == ['progress', 'final']
 
 
@@ -345,7 +366,7 @@ def test_resolve_max_concurrency_bounds() -> None:
         _ = resolve_max_concurrency(0, 3)
     assert resolve_max_concurrency(None, 0) == 0
     assert resolve_max_concurrency(5, 0) == 0
-    assert resolve_max_concurrency(None, 3) is None
+    assert resolve_max_concurrency(None, 3) == 3  # noqa: PLR2004
     assert resolve_max_concurrency(5, 3) == 3  # noqa: PLR2004
     assert resolve_max_concurrency(2, 3) == 2  # noqa: PLR2004
     assert resolve_max_concurrency(1, 1) == 1

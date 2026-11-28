@@ -258,11 +258,13 @@ async def skills_records(api: FakeApi) -> None:
     api.answer('GET', '/v1/skills', Reply(json={'items': [SKILL_RECORD]}))
     api.answer('POST', '/v1/skills', Reply(status=201, json=SKILL_RECORD))
     api.answer('GET', '/v1/skills/skl_1', Reply(json=SKILL_RECORD))
+    api.answer('DELETE', '/v1/skills/skl_1', Reply(json={'success': True}))
     skills = api.client().skills
 
     await skills.alist(query='lookup', limit=5)
     await skills.acreate(_skill(memory_id='skl_1'))
     await skills.aget('skl_1')
+    await skills.adelete('skl_1')
 
 
 async def skill_sets_records(api: FakeApi) -> None:

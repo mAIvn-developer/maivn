@@ -28,10 +28,16 @@ def reported_stream(
 
 
 def report_event(event: StreamEvent, reporter: BaseReporter | None) -> StreamEvent:
-    """Render one event and finalize the report without mutating canonical event fields."""
+    """Render one event and finalize the report without mutating canonical event fields.
+
+    Only the run's own ``final`` prints the answer and execution summary. A
+    delegated sub-agent or swarm member finishing is a step inside the run, so its
+    ``final`` (stamped with ``parent_session_id``) must not print a second answer
+    and a summary of its own.
+    """
     if reporter is None:
         return event
     reporter.report_event(event)
-    if event.event_type == 'final':
+    if event.event_type == 'final' and not event.data.get('parent_session_id'):
         reporter.report_response(response_from_stream_events((event,)))
     return event

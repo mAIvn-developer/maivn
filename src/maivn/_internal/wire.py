@@ -64,6 +64,7 @@ SKILL_SET_CHILD_SET_PATH = '/v1/skill-sets/{set_id}/skill-sets/{child_set_id}'
 MEMORY_SKILLS_PATH = '/v1/memory/skills'
 MEMORY_ENRICHMENTS_PATH = '/v1/memory/enrichments/{session_id}'
 MEMORY_SKILL_PATH = '/v1/memory/skills/{memory_id}'
+MEMORY_USER_PATH = '/v1/memory/users/{user_id}'
 MEMORY_INSIGHTS_PATH = '/v1/memory/insights'
 MEMORY_INSIGHT_PATH = '/v1/memory/insights/{memory_id}'
 MEMORY_INSIGHT_PROMOTE_PATH = '/v1/memory/insights/{memory_id}/promote'
@@ -112,6 +113,7 @@ def run_config_payload(options: RunOptions) -> JsonObject:
     _set_optional(payload, 'invocation_id', options.invocation_id)
     _set_optional(payload, 'project_id', options.project_id)
     _set_optional(payload, 'agent_id', options.agent_id)
+    _set_optional(payload, 'agent_name', options.agent_name)
     _set_optional(payload, 'swarm_id', options.swarm_id)
     _set_optional(payload, 'client_timezone', options.client_timezone)
     _set_optional(payload, 'sdk_deployment_timezone', options.sdk_deployment_timezone)
@@ -284,6 +286,8 @@ def _agent_spec(
 ) -> JsonObject:
     path = _agent_path(agent, ancestors)
     spec: JsonObject = {'name': name}
+    # A developer-set id travels beside the name: the delegated run executes under it.
+    _set_optional(spec, 'agent_id', _string_attr(agent, 'agent_id'))
     system_tools = getattr(agent, 'system_tools_config', None)
     if isinstance(system_tools, SystemToolsConfig):
         policy = system_tools.to_metadata_patch()
@@ -852,6 +856,7 @@ __all__ = [
     'MEMORY_INSIGHT_PROMOTE_PATH',
     'MEMORY_SKILLS_PATH',
     'MEMORY_SKILL_PATH',
+    'MEMORY_USER_PATH',
     'RESOURCES_PATH',
     'RESOURCE_BIND_PATH',
     'RESOURCE_PATH',

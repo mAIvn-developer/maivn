@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.1.0] - 2026-11-27
+
+Fixes found while rebuilding the tutorial series on 3.0. Two defaults change: `events()` no longer prints, and normalized streams give one completion per tool call.
+
+### Added
+- `BoundThread.time_travel(checkpoint_id, message, *, branch_from_message_id=None, options=None)` and `atime_travel` wait for the forked run, execute SDK-local tools as `invoke` does, and return an `InvokeResponse`. `time_travel_stream` and `atime_travel_stream` stream it.
+- `client.skills.delete(skill_id)` and `adelete` delete a first-class skill (`Skill.memory_id`) and return `SkillDeleteResponse`.
+- `batch` and `abatch` take `return_exceptions=False`. When true, a failing item returns its exception in place and the other results are kept. The return type stays `list[InvokeResponse]` unless `return_exceptions=True` is passed.
+- `Agent.preview_redaction` / `apreview_redaction` (and on `Swarm`) preview exactly the messages the scope sends, including its system prompt, so the approved preview matches the run.
+- `client.jobs.wait(session_id, *, timeout=None, poll_interval=2.0)` and `async_wait` poll a hosted job until it ends; they raise `TimeoutError` on timeout.
+- `HostedJobLocalToolsError` (with `.tool_names`) for the platform's `hosted_job_local_tools_unsupported` refusal.
+- Approval handlers that declare `tool_name`, `arguments` or `call_id` (or `**kwargs`) receive them. `arguments` is a read-only copy of the call's real arguments, private values as placeholders, which the platform sends only to the SDK process that started the run; stored checkpoints, thread history, Portal, Studio, run events and webhooks keep them empty. The approval is bound to those exact arguments, so approving one set does not let the same call run with another. It matches by call identity only where the platform binds arguments after approval (a deferred-interrupt placeholder, or a tool with an agent dependency), or when a platform that does not send approval arguments shows a tool with parameters with none.
+- `client.memory.delete_user(user_id)` and `adelete_user` hard-delete one end user's memory (insights, conversational facts, learned skills and extraction receipts) and return `MemoryUserDeleteResponse` with the counts. The platform writes an audit record and needs migration 090.
+- `RunOptions.agent_name`. Agents send their `agent_id` and name with delegated runs, so parent and child are labelled the same way in traces (needs `maivn-contracts` 0.1.8).
+- `maivn connections webhook-secret` creates or rotates the signing secret an `on_webhook` trigger needs, and `maivn connections send-test` signs a sample delivery locally and posts it to the hosted receiver (generic, Stripe, GitHub and email-inbox connections; `--body-file` replays a saved body). The secret is never sent or printed.
+- `maivn dev-tunnel` against a hosted platform prints that platform's own public receivers instead of forwarding.
+- Verbose output shows a `Cycle n/m` marker at each cycle boundary when `max_cycles` is set; normalized streams carry it as an `enrichment` event with phase `cycle_started`.
+- OR and nested decision gates. `require=` on `Agent.decide`, `Swarm.decide`, the structured-output, event and follow-up builders, `DecisionInvocationBuilder.decide` and `DecisionStep` accepts one gate expression built with `match(question, value_or_values)`, `all_of(*gates)` and `any_of(*gates)` from `maivn.decisions` (type `DecisionGate`). A mapping value may also be a collection, meaning any of those values: `{'severity': {'high', 'critical'}}`. Gates stay fail-open: only an accepted primary answer counts, so a fallback, low-confidence or failed answer is unknown, and a stage skips only when its whole gate is definitely false (`any_of` of a false and an unknown part does not skip). Unknown questions, undeclared choices, empty `all_of()`/`any_of()` and gates on `at='after'` stages are rejected when declared. `DecisionInvocationResult.skipped_gate` and `DecisionCallResult.skipped_gate` name the part of the gate that was false. Plain `Mapping[str, str]` gates behave, send and record exactly as before, and nothing new crosses the wire.
+
+### Changed
+- Requires `maivn-contracts>=0.1.8`.
+- `events()` on `Agent`, `Swarm` and decision builders defaults to `auto_verbose=False`. Pass `auto_verbose=True` for the previous terminal output.
+- Normalized streams emit one `completed` tool event per call, carrying the result and the tool's real type (`func` for a local function, not `system`). Telemetry reports one `system_tool_complete` per local tool. A completion that carries the result is still reported after an earlier bare echo of the same call. Bridges keep sending a completed tool's result as `system_tool_complete`, as frontends expect.
+- `batch` and `abatch` share one default concurrency, `min(32, os.cpu_count() + 4)` capped at the number of inputs. `abatch` previously started every input at once.
+- When a final tool's Pydantic model is known, `response.result` is that model instance instead of a dict.
+- `Swarm.invoke(force_final_tool=True)` raises `ValueError` locally when two members set `use_as_final_output`, as documented.
+- Agent and swarm system prompts are sent turn-scoped on invoke paths, so thread history no longer repeats them each turn.
+- Verbose output: a call blocked by a `before_execute` hook prints `Blocked <tool>: <reason>` and counts under `Tools Blocked`, not `Tools Executed`; a sub-agent's final answer is printed once; plain-tier swarm member output prints as whole lines prefixed `[Member]`; the session line shows the requested tier or model instead of always `model auto`.
+- A stdio MCP server that dies at startup raises an error naming the server and exit code; its stderr tail is logged locally at WARNING on `maivn.mcp`, with secret values redacted, and never sent to the model.
+- `VaultSetupError` names `InMemoryPrivateDataStore()` for offline tests; a bare 503 from redaction review explains the vault configuration it needs; `thread_user_mismatch` gets an explanatory message.
+- `jobs.start` refuses SDK-local Python tools with a `ValueError` naming them.
+
+### Fixed
+- A tool that outruns `tool_execution_timeout` no longer loses the run's answer: a late result rejected with 409 `invoke_not_running` or 404 `unknown_tool_call` is logged and the stream continues.
+
 ## [3.0.0] - 2026-11-22
 
 The next release is 3.0.0, a breaking release: the SDK no longer accepts any setting that has no effect. Five settings now reach real controls, and every other setting that did nothing was removed. A removed name fails, and most say what to use instead. See `MIGRATION.md` and the platform documentation's "Upgrading to SDK 3" page.

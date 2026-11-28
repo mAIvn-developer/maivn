@@ -118,6 +118,47 @@ class MaivnHTTPError(MaivnSDKError):
         super().__init__(message)
 
 
+HOSTED_JOB_LOCAL_TOOLS_ERROR_CODE = 'hosted_job_local_tools_unsupported'
+
+
+class HostedJobLocalToolsError(MaivnHTTPError):
+    """Raised when a hosted job was refused because it would need SDK-local tools.
+
+    A hosted job runs entirely on the platform, after this process may have
+    exited, so Python tools that run in this process cannot be part of it.
+    ``tool_names`` lists the tools the platform named, when it named them.
+    """
+
+    def __init__(  # noqa: PLR0913 - one keyword per envelope member.
+        self,
+        *,
+        status_code: int,
+        reason: str,
+        code: str | None = None,
+        detail: Any | None = None,
+        fields: list[dict[str, str]] | None = None,
+        retry_after: int | None = None,
+    ) -> None:
+        """Create the refusal, reading the tool names out of the detail."""
+        context = cast('dict[str, object]', detail) if isinstance(detail, dict) else {}
+        raw = context.get('tools', context.get('tool_names'))
+        names = cast('list[object]', raw) if isinstance(raw, list) else []
+        self.tool_names: tuple[str, ...] = tuple(name for name in names if isinstance(name, str))
+        guidance = (
+            'Hosted jobs run on the platform without this process, so SDK-local Python '
+            'tools cannot run in them. Use a registered agent whose tools are hosted '
+            '(MCP or platform tools), or run the agent with invoke() instead.'
+        )
+        super().__init__(
+            status_code=status_code,
+            reason=f'{reason} - {guidance}',
+            code=code,
+            detail=cast('object', detail),
+            fields=fields,
+            retry_after=retry_after,
+        )
+
+
 def _field_diagnostic(field: object) -> str:
     if not isinstance(field, dict):
         return ''
@@ -133,6 +174,7 @@ __all__ = [
     'AsyncContextError',
     'ConfigurationError',
     'DurableBoundaryRefusedError',
+    'HostedJobLocalToolsError',
     'MaivnHTTPError',
     'MaivnSDKError',
     'ResourceRegistrationError',

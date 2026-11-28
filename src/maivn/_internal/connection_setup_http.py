@@ -100,7 +100,7 @@ class HumanSetupSession:
         path: str,
         *,
         stage: str,
-        expected: int,
+        expected: int | tuple[int, ...],
         body: dict[str, object] | None = None,
         csrf: tuple[str, str] | None = None,
     ) -> dict[str, object]:
@@ -182,8 +182,10 @@ class HumanSetupSession:
         return confirmed
 
 
-def _decode_response(raw: bytes, status: int, expected: int, stage: str) -> dict[str, object]:
-    if status != expected:
+def _decode_response(
+    raw: bytes, status: int, expected: int | tuple[int, ...], stage: str
+) -> dict[str, object]:
+    if status not in (expected if isinstance(expected, tuple) else (expected,)):
         refuse(stage, status)
     if len(raw) > MAX_RESPONSE_BYTES:
         refuse(f'{stage}_response_invalid', status)

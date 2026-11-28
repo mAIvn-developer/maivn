@@ -90,10 +90,8 @@ class RichReporter(SimpleReporter):
         """Render the final response once, avoiding a duplicate streamed transcript."""
         if not self.enabled:
             return
-        stream_id = next(
-            (key for key, text in self._streamed_text_by_assistant.items() if text == response),
-            None,
-        )
+        self._flush_member_lines()
+        stream_id = self._streamed_answer_id(response)
         if stream_id is not None:
             # Print the tail held back as a possible placeholder prefix, as Tier 0 does.
             printed = self._printed_text_by_assistant.get(stream_id, '')
@@ -112,11 +110,12 @@ class RichReporter(SimpleReporter):
         """Render stable tool, duration, and token telemetry in a panel."""
         if not self.enabled:
             return
+        self._flush_member_lines()
         self._break_stream()
-        lines = [
-            f'Tools Executed: {self._tool_count}',
-            f'Total Time: {self._elapsed_seconds():.2f}s',
-        ]
+        lines = [f'Tools Executed: {self._tool_count}']
+        if self._blocked_count:
+            lines.append(f'Tools Blocked: {self._blocked_count}')
+        lines.append(f'Total Time: {self._elapsed_seconds():.2f}s')
         token_lines = token_usage_lines(token_usage)
         if token_lines:
             lines.extend(['', 'TOKEN USAGE', *token_lines])

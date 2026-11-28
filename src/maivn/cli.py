@@ -15,9 +15,14 @@ from typing import TYPE_CHECKING, Final, TextIO, cast
 from maivn import Agent, MaivnHTTPError, MaivnSDKError
 from maivn.__version__ import __version__
 from maivn._internal.cloudflared_install import install_cloudflared
-from maivn._internal.config import LOCAL_BASE_URL, PROJECT_ID_ENV_VAR
+from maivn._internal.config import LOCAL_BASE_URL, PROJECT_ID_ENV_VAR, local_tool_base_url
 from maivn._internal.connection_setup_cli import run_connections
-from maivn._internal.dev_tunnel import CloudflaredTunnel, ReceiverProxy, require_cloudflared
+from maivn._internal.dev_tunnel import (
+    CloudflaredTunnel,
+    ReceiverProxy,
+    hosted_receiver_urls,
+    require_cloudflared,
+)
 from maivn._internal.local_file_cli import run_watch_files
 from maivn._internal.serving import (
     HEARTBEAT_INTERVAL_SECONDS,
@@ -155,13 +160,24 @@ def _run_dev_tunnel(args: list[str]) -> None:
         epilog=(
             f'Only selected receiver POSTs reach {LOCAL_BASE_URL}. '
             'Signatures remain required. Keep agents serving locally. '
-            'Press Ctrl-C to close the tunnel and its local proxy.'
+            'Press Ctrl-C to close the tunnel and its local proxy. '
+            'Against a hosted platform (an HTTPS --base-url or MAIVN_BASE_URL) no tunnel '
+            "is opened: the command prints that platform's own receiver URLs, and "
+            'maivn serve pointed at the same platform runs the fires on this machine.'
         ),
     )
     parser.add_argument(
         '--connection-id',
         action='append',
         help='Connection to expose; repeat for each connection.',
+    )
+    parser.add_argument(
+        '--base-url',
+        default=None,
+        help=(
+            'The platform the connections belong to. Defaults to MAIVN_BASE_URL, or to '
+            f'{LOCAL_BASE_URL} when unset.'
+        ),
     )
     parser.add_argument(
         '--install',
@@ -184,6 +200,11 @@ def _run_dev_tunnel(args: list[str]) -> None:
             print(f'{INFO_PREFIX} Ready: {path}. No tunnel is open.')
             print('Start with: maivn dev-tunnel --connection-id YOUR_CONNECTION_ID')
             return
+        base_url = cast('str | None', parsed.base_url) or local_tool_base_url()
+        hosted = hosted_receiver_urls(base_url, connection_ids)
+        if hosted is not None:
+            _print_hosted_receivers(hosted)
+            return
         # Verify the executable before opening any listener.
         require_cloudflared()
         with ReceiverProxy(connection_ids) as proxy, CloudflaredTunnel(proxy.port) as tunnel:
@@ -201,6 +222,23 @@ def _run_dev_tunnel(args: list[str]) -> None:
     except (OSError, RuntimeError, ValueError) as exc:
         print(f'{ERROR_PREFIX} {exc}', file=sys.stderr)
         sys.exit(EXIT_ERROR)
+
+
+def _print_hosted_receivers(urls: list[str]) -> None:
+    """Explain that a hosted platform's receivers are already public."""
+    print(f'{INFO_PREFIX} No tunnel is needed: these connections live on a hosted platform')
+    print(f'{INFO_PREFIX} whose receivers are already public. Give the provider these URLs:')
+    for url in urls:
+        print(f'  {url}')
+    print(
+        f'{INFO_PREFIX} The platform verifies each signed delivery and queues the fire. '
+        'Run maivn serve with the same MAIVN_BASE_URL, project and agent version, and '
+        'the fires run on this machine.'
+    )
+    print(
+        f'{INFO_PREFIX} To try it before the provider sends anything: '
+        'maivn connections send-test --connection-id ID --kind KIND'
+    )
 
 
 def _run_serve(args: list[str]) -> None:

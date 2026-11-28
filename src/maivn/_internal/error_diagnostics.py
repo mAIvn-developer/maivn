@@ -65,23 +65,46 @@ def attach_error_diagnostics(error: BaseException, *sources: Mapping[str, object
             setattr(error, 'correlation', correlation)  # noqa: B010 - additive third-party exception metadata.
 
 
+_ACTION_HINTS: tuple[tuple[frozenset[str], str], ...] = (
+    (
+        frozenset({'durable_event_refused', 'private_placeholder_unresolvable'}),
+        'Check private-data declarations and the refused field before submitting more work.',
+    ),
+    (
+        frozenset(
+            {
+                'contract_validation_failed',
+                'validation_failed',
+                'invalid_arguments',
+                'structured_output_invalid_json',
+            }
+        ),
+        'Check arguments and the expected output schema.',
+    ),
+    (
+        frozenset({'permission_denied', 'unauthorized', 'forbidden', 'configuration_error'}),
+        'Check configuration and permissions.',
+    ),
+    (
+        frozenset({'usage_pending', 'accounting_incomplete', 'settlement_pending'}),
+        'Wait for settlement and query session usage again.',
+    ),
+    (
+        frozenset({'thread_user_mismatch'}),
+        "The thread belongs to another user: use the owner's user_id or a new thread.",
+    ),
+    (
+        frozenset({'cancelled', 'session_cancelled'}),
+        'Inspect the session for work completed before cancellation.',
+    ),
+)
+
+
 def error_action_hint(code: str | None) -> str:
     """Suggest inspection or correction without authorizing replay of executed work."""
-    if code in {'durable_event_refused', 'private_placeholder_unresolvable'}:
-        return 'Check private-data declarations and the refused field before submitting more work.'
-    if code in {
-        'contract_validation_failed',
-        'validation_failed',
-        'invalid_arguments',
-        'structured_output_invalid_json',
-    }:
-        return 'Check arguments and the expected output schema.'
-    if code in {'permission_denied', 'unauthorized', 'forbidden', 'configuration_error'}:
-        return 'Check configuration and permissions.'
-    if code in {'usage_pending', 'accounting_incomplete', 'settlement_pending'}:
-        return 'Wait for settlement and query session usage again.'
-    if code in {'cancelled', 'session_cancelled'}:
-        return 'Inspect the session for work completed before cancellation.'
+    for codes, hint in _ACTION_HINTS:
+        if code in codes:
+            return hint
     return 'Inspect the failed session before submitting more work.'
 
 

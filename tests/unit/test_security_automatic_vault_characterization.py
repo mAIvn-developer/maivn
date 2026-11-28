@@ -33,7 +33,10 @@ _SETUP_HELP = (
     'Existing vault data and its key must be restored together; no fallback was used.'
 )
 _IDENTITY_HELP = (
-    'Unable to verify vault account identity. Check your API key and network connection.'
+    'Unable to verify vault account identity. Check your API key and network connection. '
+    'In offline tests (for example with httpx.MockTransport), pass '
+    'private_data_store=InMemoryPrivateDataStore() to Client so the SDK does not open '
+    'the local vault.'
 )
 
 
@@ -406,3 +409,20 @@ def test_forget_purges_an_existing_store_and_never_creates_one(
     asyncio.run(vault.merge('thread', {'name': 'Ada'}))
     asyncio.run(vault.forget('thread'))
     assert native.vaults[0].purges == ['thread']
+
+
+def test_offline_mock_transport_failure_names_the_in_memory_store(
+    native: NativeState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A machine with an existing vault plus a mock transport gets a fix-it message."""
+    from maivn import Agent, Client  # noqa: PLC0415 - keep the public import local.
+
+    native.existing.add(None)
+    monkeypatch.delenv('MAIVN_THREAD_ID', raising=False)
+    transport = httpx.MockTransport(
+        lambda _request: httpx.Response(400, json={'detail': 'Bad request.', 'code': 'bad'})
+    )
+    agent = Agent(name='desk', client=Client(api_key='test-key', transport=transport))
+    with pytest.raises(VaultSetupError) as caught:
+        _ = agent.invoke('hi', thread_id='thr-offline')
+    assert str(caught.value) == _IDENTITY_HELP

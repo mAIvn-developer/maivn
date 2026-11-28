@@ -15,6 +15,7 @@ from maivn._internal.wire import (
     MEMORY_INSIGHTS_PATH,
     MEMORY_SKILL_PATH,
     MEMORY_SKILLS_PATH,
+    MEMORY_USER_PATH,
 )
 
 if TYPE_CHECKING:
@@ -190,6 +191,18 @@ class MemoryDeleteResponse(BaseModel):
     success: StrictBool
 
 
+class MemoryUserDeleteResponse(BaseModel):
+    """Counts of one end user's memory that was permanently deleted."""
+
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+    user_id: StrictStr
+    insights_deleted: StrictInt = Field(ge=0)
+    graph_assertions_deleted: StrictInt = Field(ge=0)
+    skills_deleted: StrictInt = Field(ge=0)
+    enrichment_receipts_deleted: StrictInt = Field(ge=0)
+
+
 class _MemorySkillListResponse(BaseModel):
     """Internal list envelope for skill memory records."""
 
@@ -207,7 +220,13 @@ class _MemoryInsightListResponse(BaseModel):
 
 
 class MemorySkillsClient:
-    """Skill memory collection facade."""
+    """Skill memory collection facade.
+
+    These are learned skill memories under ``/v1/memory/skills``: records made with
+    ``memory.skills.create`` or returned by ``memory.skills.list``. First-class
+    skills made with ``skills.create`` or ``Agent.add_skill`` live in a separate
+    store; their ids are unknown here (404), so delete them with ``skills.delete``.
+    """
 
     def for_user(self, user_id: str) -> MemorySkillsClient:
         """Return independent customer management; derive user_id on a trusted backend."""
@@ -266,7 +285,11 @@ class MemorySkillsClient:
         )
 
     def delete(self, memory_id: str) -> MemoryDeleteResponse:
-        """Soft-delete one skill memory record."""
+        """Soft-delete one skill memory record.
+
+        Accepts only ids from ``memory.skills`` (create or list). For a skill made
+        with ``skills.create`` or ``Agent.add_skill`` use ``skills.delete``.
+        """
         return run_blocking(lambda: self.adelete(memory_id))
 
     async def adelete(self, memory_id: str) -> MemoryDeleteResponse:
@@ -422,6 +445,24 @@ class MemoryClient:
         self.insights = MemoryInsightsClient(http)
         self.enrichments = MemoryEnrichmentsClient(http)
 
+    def delete_user(self, user_id: str) -> MemoryUserDeleteResponse:
+        """Permanently delete everything the platform remembers about one end user.
+
+        Removes the user's insights, conversational facts, learned skills and extraction
+        receipts in this project. It cannot be undone; the platform keeps an audit record
+        with the counts, never the content. A client bound with ``for_user`` may erase
+        only that same user.
+        """
+        return run_blocking(lambda: self.adelete_user(user_id))
+
+    async def adelete_user(self, user_id: str) -> MemoryUserDeleteResponse:
+        """Permanently delete one end user's memory asynchronously."""
+        if not user_id:
+            message = 'user_id must not be empty'
+            raise ValueError(message)
+        path = MEMORY_USER_PATH.format(user_id=quote(user_id, safe=''))
+        return MemoryUserDeleteResponse.model_validate(await self._get_http().delete(path))
+
 
 def _list_params(query: str | None, limit: int) -> dict[str, str | int]:
     params: dict[str, str | int] = {'limit': limit}
@@ -447,4 +488,5 @@ __all__ = [
     'MemorySkillCreate',
     'MemorySkillStep',
     'MemorySkillUpdate',
+    'MemoryUserDeleteResponse',
 ]

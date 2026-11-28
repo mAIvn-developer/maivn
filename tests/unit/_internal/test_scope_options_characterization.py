@@ -156,8 +156,13 @@ def test_scope_system_prompt_is_prepended_only_without_an_existing_system_messag
         [SystemMessage(content='Caller prompt.'), HumanMessage(content='hello')],
     )
 
+    # The scope's own prompt is turn-scoped: resent each invoke, stored once per thread.
     assert prompted['messages'] == [
-        {'role': 'system', 'content': 'Scope prompt.'},
+        {
+            'role': 'system',
+            'content': 'Scope prompt.',
+            'metadata': {'system_prompt_scope': 'turn'},
+        },
         {'role': 'user', 'content': 'hello'},
     ]
     assert caller_owned['messages'] == [

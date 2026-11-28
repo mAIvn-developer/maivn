@@ -33,6 +33,13 @@ import os
 import sys
 
 mode = sys.argv[1]
+if mode == 'crash':
+    for index in range(50):
+        sys.stderr.write(f'noise line {index}\\n')
+    sys.stderr.write('ModuleNotFoundError: No module named fastmcp\\n')
+    sys.stderr.write('token=' + os.environ.get('FAKE_SERVER_TOKEN', '') + '\\n')
+    sys.stderr.flush()
+    sys.exit(3)
 for line in sys.stdin:
     request = json.loads(line)
     if 'id' not in request:
@@ -317,10 +324,34 @@ def test_stdio_runtime_reports_a_closed_server(stdio_script: str) -> None:
     """A server that exits before answering is reported as closed."""
     server = _stdio(stdio_script, 'exit')
     try:
-        with pytest.raises(RuntimeError, match=r'^MCP stdio server closed unexpectedly$'):
+        with pytest.raises(RuntimeError, match=r"^MCP stdio server 'local' closed unexpectedly"):
             _ = server.list_tools()
     finally:
         server.close()
+
+
+def test_stdio_runtime_keeps_stderr_local_and_redacted(
+    stdio_script: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The raised error has fixed text; the stderr tail is only logged locally, redacted."""
+    secret = 'sk-fake-secret-value-123'  # noqa: S105 - fake value for the redaction test.
+    server = _stdio(stdio_script, 'crash', env={'FAKE_SERVER_TOKEN': secret})
+    try:
+        with caplog.at_level('WARNING', logger='maivn'), pytest.raises(RuntimeError) as caught:
+            _ = server.list_tools()
+    finally:
+        server.close()
+    text = str(caught.value)
+    assert text == (
+        "MCP stdio server 'local' closed unexpectedly (exit code 3); "
+        'see the local log for its stderr.'
+    )
+    logged = '\n'.join(record.getMessage() for record in caplog.records)
+    assert 'ModuleNotFoundError: No module named fastmcp' in logged
+    assert 'noise line 49' in logged
+    assert 'noise line 0\n' not in logged  # bounded tail, not the whole stream
+    assert secret not in logged
+    assert 'token=[REDACTED]' in logged
 
 
 def test_stdio_runtime_times_out_on_a_silent_server(stdio_script: str) -> None:

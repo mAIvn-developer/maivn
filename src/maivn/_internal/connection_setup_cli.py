@@ -22,6 +22,8 @@ from maivn._internal.connection_setup_http import (
     refuse,
     safe_origin,
 )
+from maivn._internal.send_test_cli import run_send_test
+from maivn._internal.webhook_secret_cli import run_webhook_secret
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -361,6 +363,18 @@ def run_connections(args: Sequence[str]) -> None:
     parser = _parser()
     if not args or args[0] in {'-h', '--help'}:
         parser.print_help()
+        sys.stdout.write(
+            '\nAlso: maivn connections webhook-secret creates or rotates the vault:// '
+            'signing secret an on_webhook trigger verifies (see its --help).\n'
+            'Also: maivn connections send-test signs one sample delivery and posts it to a '
+            'connection or on_webhook trigger receiver, hosted or local (see its --help).\n'
+        )
+        return
+    if args[0] == 'webhook-secret':
+        run_webhook_secret(args[1:])
+        return
+    if args[0] == 'send-test':
+        run_send_test(args[1:])
         return
     if args[0] != 'create':
         parser.error('unsupported operation')

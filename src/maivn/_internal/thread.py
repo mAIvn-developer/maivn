@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Protocol, cast
 from uuid import uuid4
 
 from maivn._internal.api.async_stream import stream_async_iterator
+from maivn._internal.compat.invocation import response_from_stream_events
 from maivn._internal.models import InvokeResponse, RunOptions, StreamEvent, ThreadState
 
 if TYPE_CHECKING:
@@ -63,6 +64,32 @@ class _AsyncStream(Protocol):
     ) -> AsyncIterator[StreamEvent]: ...
 
 
+class _SyncTimeTravelStream(Protocol):
+    def __call__(
+        self,
+        thread_id: str,
+        *,
+        checkpoint_id: str,
+        message: SdkMessagesInput,
+        branch_from_message_id: str | None,
+        options: RunOptions | None,
+        **kwargs: object,
+    ) -> Iterator[StreamEvent]: ...
+
+
+class _AsyncTimeTravelStream(Protocol):
+    def __call__(
+        self,
+        thread_id: str,
+        *,
+        checkpoint_id: str,
+        message: SdkMessagesInput,
+        branch_from_message_id: str | None,
+        options: RunOptions | None,
+        **kwargs: object,
+    ) -> AsyncIterator[StreamEvent]: ...
+
+
 class _SyncThreadEvents(Protocol):
     def __call__(self, thread_id: str, *, options: RunOptions) -> Iterator[StreamEvent]: ...
 
@@ -90,6 +117,8 @@ class _ThreadOwner(Protocol):
     athread_events: _AsyncThreadEvents
     get_thread: _GetThread
     aget_thread: _AGetThread
+    time_travel_thread_stream: _SyncTimeTravelStream
+    atime_travel_thread_stream: _AsyncTimeTravelStream
 
 
 class _Close(Protocol):
@@ -260,6 +289,111 @@ class BoundThread:
             finally:
                 await _aclose_iterator(source)
 
+    def time_travel(
+        self,
+        checkpoint_id: str,
+        message: SdkMessagesInput,
+        *,
+        branch_from_message_id: str | None = None,
+        options: RunOptions | None = None,
+        **stream_kwargs: object,
+    ) -> InvokeResponse:
+        """Rewind this thread to a checkpoint and wait for the new path's response.
+
+        Like ``send``, the forked run streams here, so the owner's local tools
+        execute and interrupts are answered before the response returns.
+        """
+        events = list(
+            self.time_travel_stream(
+                checkpoint_id,
+                message,
+                branch_from_message_id=branch_from_message_id,
+                options=options,
+                **stream_kwargs,
+            )
+        )
+        return self._time_travel_response(events)
+
+    async def atime_travel(
+        self,
+        checkpoint_id: str,
+        message: SdkMessagesInput,
+        *,
+        branch_from_message_id: str | None = None,
+        options: RunOptions | None = None,
+        **stream_kwargs: object,
+    ) -> InvokeResponse:
+        """Asynchronously rewind this thread and wait for the new path's response."""
+        events = [
+            event
+            async for event in self.atime_travel_stream(
+                checkpoint_id,
+                message,
+                branch_from_message_id=branch_from_message_id,
+                options=options,
+                **stream_kwargs,
+            )
+        ]
+        return self._time_travel_response(events)
+
+    def time_travel_stream(
+        self,
+        checkpoint_id: str,
+        message: SdkMessagesInput,
+        *,
+        branch_from_message_id: str | None = None,
+        options: RunOptions | None = None,
+        **stream_kwargs: object,
+    ) -> Generator[StreamEvent, None, None]:
+        """Rewind this thread to a checkpoint and stream the replacement path."""
+        kwargs = self._invoke_kwargs(stream_kwargs)
+
+        def iterator() -> Generator[StreamEvent, None, None]:
+            with self._active_operation():
+                source = self._owner.time_travel_thread_stream(
+                    self._thread_id,
+                    checkpoint_id=checkpoint_id,
+                    message=message,
+                    branch_from_message_id=branch_from_message_id,
+                    options=self._invocation_options(options),
+                    **kwargs,
+                )
+                try:
+                    for event in source:
+                        self._observe(event)
+                        yield event
+                finally:
+                    _close_iterator(source)
+
+        return iterator()
+
+    async def atime_travel_stream(
+        self,
+        checkpoint_id: str,
+        message: SdkMessagesInput,
+        *,
+        branch_from_message_id: str | None = None,
+        options: RunOptions | None = None,
+        **stream_kwargs: object,
+    ) -> AsyncGenerator[StreamEvent, None]:
+        """Asynchronously rewind this thread and stream the replacement path."""
+        kwargs = self._invoke_kwargs(stream_kwargs)
+        with self._active_operation():
+            source = self._owner.atime_travel_thread_stream(
+                self._thread_id,
+                checkpoint_id=checkpoint_id,
+                message=message,
+                branch_from_message_id=branch_from_message_id,
+                options=self._invocation_options(options),
+                **kwargs,
+            )
+            try:
+                async for event in source:
+                    self._observe(event)
+                    yield event
+            finally:
+                await _aclose_iterator(source)
+
     def state(self) -> ThreadState:
         """Return the current durable state for this thread."""
         return self._owner.get_thread(self._thread_id)
@@ -360,6 +494,13 @@ class BoundThread:
         self._resume_from_position = max(self._resume_from_position, event.position)
         if event.data.get('parent_session_id') is None:
             self._record_session_id(event.data.get('session_id'))
+
+    def _time_travel_response(self, events: list[StreamEvent]) -> InvokeResponse:
+        response = response_from_stream_events(events)
+        if response.thread_id is None:
+            response = response.model_copy(update={'thread_id': self._thread_id})
+        self._record_response_session(response)
+        return response
 
     def _record_response_session(self, response: InvokeResponse) -> None:
         self._record_session_id(getattr(response, 'session_id', None))

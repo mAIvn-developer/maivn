@@ -14,6 +14,7 @@ back.
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Any
@@ -23,6 +24,7 @@ import pytest
 from pydantic import AnyUrl
 
 from maivn import Agent, Client, ClientConfig, MaivnHTTPError
+from maivn._internal import serving as _serving
 from maivn._internal.claiming import (
     CLAIMS_PATH,
     ClaimedWork,
@@ -46,6 +48,7 @@ _TEMPLATE = 'Triage {{event.subject}} from {{event.sender.name}}'
 # Named so the assertions read as counts of attempts rather than magic numbers.
 _TWO_REFUSALS_THEN_WORK = 3
 _TWO_FIRES = 2
+_SHORT_PAUSE_SECONDS = 0.01
 # A guard on the busy-wait below: the keepalive is what this test waits for, and
 # a broken one must fail the assertion rather than spin the suite.
 _KEEPALIVE_REPORT_BUDGET = 20
@@ -317,8 +320,15 @@ def test_ctrl_c_hands_back_an_unfinished_claim_and_still_stops_cleanly() -> None
     assert stub.serving_calls[-1] == ('DELETE', f'{_SERVING_PATH}/prc-1')
 
 
-def test_a_transient_claim_failure_costs_a_pause_and_not_the_process() -> None:
+def test_a_transient_claim_failure_costs_a_pause_and_not_the_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """One bad network moment must not take the serving process down with it."""
+    # The real pause after a refusal is two seconds, so two refusals would sleep
+    # four of the five seconds `_serve_until` allows and fail on a slow runner.
+    monkeypatch.setattr(
+        _serving, 'WorkLoop', functools.partial(WorkLoop, idle_poll_seconds=_SHORT_PAUSE_SECONDS)
+    )
     stub = _PlatformStub(
         claim_pages=[
             int(HTTPStatus.SERVICE_UNAVAILABLE),
