@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections.abc import Mapping, Sequence
 from http import HTTPStatus
 from importlib import import_module
 from typing import TYPE_CHECKING, cast
@@ -53,6 +54,8 @@ from maivn._internal.client_stream import (
 from maivn._internal.compat.invocation import response_from_stream_events
 from maivn._internal.compat.privacy import (
     CoverRegion,
+    DocumentAdjustmentRequest,
+    DocumentAdjustmentResponse,
     PIIWhitelist,
     PrivateData,
     RedactedMessage,
@@ -128,8 +131,6 @@ if TYPE_CHECKING:
         AsyncIterator,
         Callable,
         Generator,
-        Mapping,
-        Sequence,
     )
     from pathlib import Path
 
@@ -179,6 +180,7 @@ class Client:
         pii_whitelist: PIIWhitelist | None = None,
         known_pii_values: Sequence[str | PrivateData] | None = None,
         cover_regions: list[CoverRegion] | None = None,
+        auto_adjust_documents: bool = True,
         timeout_seconds: float = 300.0,
     ) -> RedactionPreviewResponse:
         """Preview the shielded copy without starting a run."""
@@ -192,6 +194,7 @@ class Client:
                 pii_whitelist=pii_whitelist,
                 known_pii_values=known_pii_values,
                 cover_regions=cover_regions,
+                auto_adjust_documents=auto_adjust_documents,
                 timeout_seconds=timeout_seconds,
             )
         )
@@ -207,6 +210,7 @@ class Client:
         pii_whitelist: PIIWhitelist | None = None,
         known_pii_values: Sequence[str | PrivateData] | None = None,
         cover_regions: list[CoverRegion] | None = None,
+        auto_adjust_documents: bool = True,
         timeout_seconds: float = 300.0,
     ) -> RedactionPreviewResponse:
         """Preview the shielded copy asynchronously."""
@@ -214,7 +218,12 @@ class Client:
         wire_prompt = (
             prompt
             if isinstance(prompt, str)
-            else (messages if isinstance(prompt, list) else messages[0])
+            else (
+                messages
+                if isinstance(prompt, Sequence)
+                and not isinstance(prompt, bytes | bytearray | Mapping)
+                else messages[0]
+            )
         )
         extra_attachments = [coerce_attachment_input(a) for a in attachments or []]
         request = RedactionPreviewRequest.model_validate(
@@ -227,6 +236,7 @@ class Client:
                 'attachments': extra_attachments,
                 'resources': resources or [],
                 'cover_regions': cover_regions,
+                'auto_adjust_documents': bool(auto_adjust_documents),
                 'pii_whitelist': pii_whitelist.model_dump(mode='json') if pii_whitelist else None,
                 'known_pii_values': [
                     {**value.model_dump(mode='json', exclude_none=True), 'value': str(value.value)}
@@ -245,6 +255,61 @@ class Client:
                 request.model_dump(mode='json', exclude_none=True),
             ),
             context={'messages': messages, 'attachments': extra_attachments},
+        )
+
+    def adjust_documents(
+        self,
+        prompt: SdkMessagesInput | None = None,
+        *,
+        attachments: list[AttachmentInput] | None = None,
+        enabled: bool = True,
+        timeout_seconds: float = 300.0,
+    ) -> DocumentAdjustmentResponse:
+        """Pre-run document outline, skew, and tilt adjustment without starting a run."""
+        return run_blocking(
+            lambda: self.aadjust_documents(
+                prompt,
+                attachments=attachments,
+                enabled=enabled,
+                timeout_seconds=timeout_seconds,
+            )
+        )
+
+    async def aadjust_documents(
+        self,
+        prompt: SdkMessagesInput | None = None,
+        *,
+        attachments: list[AttachmentInput] | None = None,
+        enabled: bool = True,
+        timeout_seconds: float = 300.0,
+    ) -> DocumentAdjustmentResponse:
+        """Asynchronously adjust document outline, skew, and tilt before invocation."""
+        wire_prompt: object = None
+        if prompt is not None:
+            messages = to_contract_messages(prompt)
+            wire_prompt = (
+                prompt
+                if isinstance(prompt, str)
+                else (
+                    messages
+                    if isinstance(prompt, Sequence)
+                    and not isinstance(prompt, bytes | bytearray | Mapping)
+                    else messages[0]
+                )
+            )
+        extra_attachments = [coerce_attachment_input(a) for a in attachments or []]
+        request = DocumentAdjustmentRequest.model_validate(
+            {
+                'prompt': wire_prompt,
+                'attachments': extra_attachments,
+                'enabled': enabled,
+            }
+        )
+        return DocumentAdjustmentResponse.model_validate(
+            await self._http(timeout_seconds=timeout_seconds).post(
+                '/v1/document-adjustments',
+                request.model_dump(mode='json', exclude_none=True),
+            )
         )
 
     def review_redaction(

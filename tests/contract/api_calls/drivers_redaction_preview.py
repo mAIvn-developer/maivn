@@ -44,4 +44,17 @@ async def run_review(api: FakeApi) -> None:
     await client.aapprove_redaction(reviewed)
 
 
-DRIVERS = (run_preview, run_review)
+async def run_document_adjustment(api: FakeApi) -> None:
+    """Send a standalone pre-run document adjustment request through the public client."""
+    api.answer(
+        'POST',
+        '/v1/document-adjustments',
+        Reply(json={'enabled': True, 'adjusted_count': 0, 'items': []}),
+    )
+    await api.client(private_data_store=None, auto_detect_timezone=False).aadjust_documents(
+        'straighten this scan',
+        enabled=True,
+    )
+
+
+DRIVERS = (run_preview, run_review, run_document_adjustment)

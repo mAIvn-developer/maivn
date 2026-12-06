@@ -7205,6 +7205,7 @@
   {
    "body": {
     "attachments": [],
+    "auto_adjust_documents": "boolean",
     "cover_regions": [
      {
       "attachment_id": "string",
@@ -7254,6 +7255,29 @@
     "stats",
     "thread_id",
     "user_id"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "attachments": [],
+    "enabled": "boolean",
+    "prompt": "string"
+   },
+   "driver": "run_document_adjustment",
+   "enumerated": [
+    "$"
+   ],
+   "method": "POST",
+   "path": "/v1/document-adjustments",
+   "query": [],
+   "reads": [
+    "adjusted_attachments",
+    "adjusted_count",
+    "adjusted_request",
+    "enabled",
+    "items"
    ],
    "response": "json",
    "status": 200

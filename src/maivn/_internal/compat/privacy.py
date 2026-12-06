@@ -34,6 +34,14 @@ from maivn_contracts.messages import (
 from maivn_contracts.messages import (
     PIIWhitelist as ContractPIIWhitelist,
 )
+from maivn_contracts.messages.document_adjustment import (
+    AdjustedDocumentItem,
+    AdjustedDocumentPage,
+    DocumentAdjustmentRequest,
+)
+from maivn_contracts.messages.document_adjustment import (
+    DocumentAdjustmentResponse as ContractDocumentAdjustmentResponse,
+)
 from maivn_contracts.messages.redaction_preview import (
     RedactionPreviewRequest,
 )
@@ -302,6 +310,7 @@ class RedactedMessage(BaseModel):
     known_pii_values: list[str | PrivateData] | None = Field(default=None, repr=False)
     pii_whitelist: PIIWhitelist | None = None
     cover_regions: list[CoverRegion] | None = Field(default=None, repr=False)
+    auto_adjust_documents: bool = True
     attachments: list[Attachment] | None = None
     artifact_refs: tuple[ArtifactRef, ...] | None = None
     metadata: dict[str, MetadataValue] | None = None
@@ -362,6 +371,7 @@ class RedactedMessage(BaseModel):
                 cover_regions=self.cover_regions,
                 known_pii_values=known_pii_values,
                 pii_whitelist=pii_whitelist,
+                auto_adjust_documents=None if self.auto_adjust_documents else False,
             ),
             metadata=self.metadata,
             ts=self.ts,
@@ -509,9 +519,44 @@ class RedactionPreviewResponse(ContractPreviewResponse):
         return base64.b64decode(image.inline_base64, validate=True) if image else None
 
 
+class DocumentAdjustmentResponse(ContractDocumentAdjustmentResponse):
+    """Pre-run document adjustment result with helpers to retrieve adjusted messages/bytes."""
+
+    def adjusted_messages(self) -> list[Message]:
+        """Return independent SDK messages carrying any adjusted document renderings."""
+        if self.adjusted_request is None:
+            message = 'document_adjustment_messages_unavailable'
+            raise ValueError(message)
+        msgs = [Message.model_validate(m.model_dump(mode='json')) for m in self.adjusted_request]
+        if self.adjusted_attachments:
+            extra = [
+                Attachment.model_validate(a.model_dump(mode='json'))
+                for a in self.adjusted_attachments
+            ]
+            target_idx = next(
+                (i for i in range(len(msgs) - 1, -1, -1) if msgs[i].role == 'user'),
+                len(msgs) - 1,
+            )
+            if target_idx >= 0:
+                existing = list(msgs[target_idx].attachments or [])
+                msgs[target_idx] = msgs[target_idx].model_copy(
+                    update={'attachments': [*existing, *extra]}
+                )
+        return msgs
+
+    def adjusted_bytes(self, item_index: int) -> bytes | None:
+        """Decode the adjusted PNG bytes for an item when adjustment modified it."""
+        b64 = self.items[item_index].adjusted_base64
+        return base64.b64decode(b64, validate=True) if b64 else None
+
+
 __all__ = [
     'HIPAA_SAFE_HARBOR_CATEGORIES',
+    'AdjustedDocumentItem',
+    'AdjustedDocumentPage',
     'CoverRegion',
+    'DocumentAdjustmentRequest',
+    'DocumentAdjustmentResponse',
     'PIIWhitelist',
     'PIIWhitelistEntry',
     'PrivateData',

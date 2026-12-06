@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-05
+
+### Added
+- Pre-run document outline, skew, tilt, folded/torn corner, and unfolded crease rectification: `Client.adjust_documents` / `aadjust_documents`, `Agent.adjust_documents` / `aadjust_documents`, `Swarm.adjust_documents` / `aadjust_documents`, and `DocumentAdjustmentResponse` (`.adjusted_messages()`, `.adjusted_bytes()`, `AdjustedDocumentItem`, `AdjustedDocumentPage`). Enabled by default (`enabled=True`) with optional `enabled=False` opt-out.
+- Integrated `auto_adjust_documents: bool = True` (default on, optional `False` opt-out) on `RedactedMessage` and `preview_redaction` / `apreview_redaction`, surfacing per-page `document_adjustments` metadata in redaction previews.
+- OR and nested decision gates. `require=` on `Agent.decide`, `Swarm.decide`, the structured-output, event and follow-up builders, `DecisionInvocationBuilder.decide` and `DecisionStep` accepts one gate expression built with `match(question, value_or_values)`, `all_of(*gates)` and `any_of(*gates)` from `maivn.decisions` (type `DecisionGate`). A mapping value may also be a collection, meaning any of those values: `{'severity': {'high', 'critical'}}`. Gates stay fail-open: only an accepted primary answer counts, so a fallback, low-confidence or failed answer is unknown, and a stage skips only when its whole gate is definitely false (`any_of` of a false and an unknown part does not skip). Unknown questions, undeclared choices, empty `all_of()`/`any_of()` and gates on `at='after'` stages are rejected when declared. `DecisionInvocationResult.skipped_gate` and `DecisionCallResult.skipped_gate` name the part of the gate that was false. Plain `Mapping[str, str]` gates behave, send and record exactly as before, and nothing new crosses the wire.
+
+### Changed
+- Requires `maivn-contracts>=0.1.9`.
+
 ## [3.1.0] - 2026-11-27
 
 Fixes found while rebuilding the tutorial series on 3.0. Two defaults change: `events()` no longer prints, and normalized streams give one completion per tool call.
@@ -24,7 +34,6 @@ Fixes found while rebuilding the tutorial series on 3.0. Two defaults change: `e
 - `maivn connections webhook-secret` creates or rotates the signing secret an `on_webhook` trigger needs, and `maivn connections send-test` signs a sample delivery locally and posts it to the hosted receiver (generic, Stripe, GitHub and email-inbox connections; `--body-file` replays a saved body). The secret is never sent or printed.
 - `maivn dev-tunnel` against a hosted platform prints that platform's own public receivers instead of forwarding.
 - Verbose output shows a `Cycle n/m` marker at each cycle boundary when `max_cycles` is set; normalized streams carry it as an `enrichment` event with phase `cycle_started`.
-- OR and nested decision gates. `require=` on `Agent.decide`, `Swarm.decide`, the structured-output, event and follow-up builders, `DecisionInvocationBuilder.decide` and `DecisionStep` accepts one gate expression built with `match(question, value_or_values)`, `all_of(*gates)` and `any_of(*gates)` from `maivn.decisions` (type `DecisionGate`). A mapping value may also be a collection, meaning any of those values: `{'severity': {'high', 'critical'}}`. Gates stay fail-open: only an accepted primary answer counts, so a fallback, low-confidence or failed answer is unknown, and a stage skips only when its whole gate is definitely false (`any_of` of a false and an unknown part does not skip). Unknown questions, undeclared choices, empty `all_of()`/`any_of()` and gates on `at='after'` stages are rejected when declared. `DecisionInvocationResult.skipped_gate` and `DecisionCallResult.skipped_gate` name the part of the gate that was false. Plain `Mapping[str, str]` gates behave, send and record exactly as before, and nothing new crosses the wire.
 
 ### Changed
 - Requires `maivn-contracts>=0.1.8`.

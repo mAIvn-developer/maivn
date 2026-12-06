@@ -313,6 +313,10 @@ def test_endpoint_heartbeat_override_sends_keepalive_comments() -> None:
 
     async def _scenario() -> None:
         async def _finish() -> None:
+            # The idle time is counted from when the stream opens, not from now:
+            # on a busy machine the request can take longer to open than any
+            # fixed wait, and the stream would end before a keepalive is due.
+            assert await bridge.wait_for_subscriber(timeout=30)
             await asyncio.sleep(0.1)
             await bridge.emit_final('done')
 

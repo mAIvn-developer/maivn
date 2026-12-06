@@ -124,7 +124,11 @@ if TYPE_CHECKING:
 
     from maivn._internal.claiming import ClaimedWork, ClaimListener, WorkRunner
     from maivn._internal.compat.mcp import MCPServer
-    from maivn._internal.compat.privacy import PrivateData, RedactionPreviewResponse
+    from maivn._internal.compat.privacy import (
+        DocumentAdjustmentResponse,
+        PrivateData,
+        RedactionPreviewResponse,
+    )
     from maivn._internal.decisions.flow import DecisionInvocationBuilder
     from maivn._internal.decisions.flow_models import DecisionQuestion
     from maivn._internal.decisions.gates import DecisionRequirement
@@ -623,6 +627,27 @@ class Agent:
             'Callable[..., Awaitable[RedactionPreviewResponse]]', self._client.apreview_redaction
         )
         return await preview(messages, **preview_options)
+
+    def adjust_documents(
+        self, prompt: SdkMessagesInput | None = None, **adjust_options: object
+    ) -> DocumentAdjustmentResponse:
+        """Pre-run document outline, skew, and tilt adjustment (enabled by default)."""
+        return run_blocking(lambda: self.aadjust_documents(prompt, **adjust_options))
+
+    async def aadjust_documents(
+        self, prompt: SdkMessagesInput | None = None, **adjust_options: object
+    ) -> DocumentAdjustmentResponse:
+        """Asynchronously adjust document outline, skew, and tilt before invocation."""
+        messages = (
+            messages_with_system_prompt(prompt, self.system_prompt, turn_scoped=True)
+            if prompt is not None
+            else None
+        )
+        adjust = cast(
+            'Callable[..., Awaitable[DocumentAdjustmentResponse]]',
+            self._client.aadjust_documents,
+        )
+        return await adjust(messages, **adjust_options)
 
     def structured_output(self, model: type[BaseModel]) -> StructuredOutputInvocationBuilder:
         """Return a bound invocable that validates the final response as ``model``."""

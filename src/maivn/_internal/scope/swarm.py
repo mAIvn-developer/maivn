@@ -106,7 +106,10 @@ if TYPE_CHECKING:
         MemoryConfig,
         SystemToolsConfig,
     )
-    from maivn._internal.compat.privacy import RedactionPreviewResponse
+    from maivn._internal.compat.privacy import (
+        DocumentAdjustmentResponse,
+        RedactionPreviewResponse,
+    )
     from maivn._internal.compat.tooling import (
         ToolTarget,
     )
@@ -584,6 +587,27 @@ class Swarm:
             'Callable[..., Awaitable[RedactionPreviewResponse]]', self._client.apreview_redaction
         )
         return await preview(messages, **preview_options)
+
+    def adjust_documents(
+        self, prompt: SdkMessagesInput | None = None, **adjust_options: object
+    ) -> DocumentAdjustmentResponse:
+        """Pre-run document outline, skew, and tilt adjustment (enabled by default)."""
+        return run_blocking(lambda: self.aadjust_documents(prompt, **adjust_options))
+
+    async def aadjust_documents(
+        self, prompt: SdkMessagesInput | None = None, **adjust_options: object
+    ) -> DocumentAdjustmentResponse:
+        """Asynchronously adjust document outline, skew, and tilt before invocation."""
+        messages = (
+            messages_with_system_prompt(prompt, self.system_prompt, turn_scoped=True)
+            if prompt is not None
+            else None
+        )
+        adjust = cast(
+            'Callable[..., Awaitable[DocumentAdjustmentResponse]]',
+            self._client.aadjust_documents,
+        )
+        return await adjust(messages, **adjust_options)
 
     @overload
     def batch(
