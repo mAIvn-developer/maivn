@@ -28,8 +28,7 @@ if TYPE_CHECKING:
     import socket
     from collections.abc import Sequence
     from types import TracebackType
-
-    from typing_extensions import Self
+    from typing import Self
 
 _CONNECTION_ID = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,199}')
 _MAX_BODY = 1_048_576

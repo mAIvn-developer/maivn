@@ -24,8 +24,7 @@ from maivn.telemetry._registry import publish_stream_event, reset_listeners_for_
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
-
-    from typing_extensions import Self
+    from typing import Self
 
 
 class _StubToolHttp:

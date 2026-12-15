@@ -10,6 +10,7 @@ from uuid import uuid4
 from maivn._internal.api.async_stream import stream_async_iterator
 from maivn._internal.compat.invocation import response_from_stream_events
 from maivn._internal.models import InvokeResponse, RunOptions, StreamEvent, ThreadState
+from maivn._internal.stream_response import response_from_async_events, response_with_thread_id
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -303,16 +304,14 @@ class BoundThread:
         Like ``send``, the forked run streams here, so the owner's local tools
         execute and interrupts are answered before the response returns.
         """
-        events = list(
-            self.time_travel_stream(
-                checkpoint_id,
-                message,
-                branch_from_message_id=branch_from_message_id,
-                options=options,
-                **stream_kwargs,
-            )
+        events = self.time_travel_stream(
+            checkpoint_id,
+            message,
+            branch_from_message_id=branch_from_message_id,
+            options=options,
+            **stream_kwargs,
         )
-        return self._time_travel_response(events)
+        return self._time_travel_response(response_from_stream_events(events))
 
     async def atime_travel(
         self,
@@ -324,17 +323,14 @@ class BoundThread:
         **stream_kwargs: object,
     ) -> InvokeResponse:
         """Asynchronously rewind this thread and wait for the new path's response."""
-        events = [
-            event
-            async for event in self.atime_travel_stream(
-                checkpoint_id,
-                message,
-                branch_from_message_id=branch_from_message_id,
-                options=options,
-                **stream_kwargs,
-            )
-        ]
-        return self._time_travel_response(events)
+        events = self.atime_travel_stream(
+            checkpoint_id,
+            message,
+            branch_from_message_id=branch_from_message_id,
+            options=options,
+            **stream_kwargs,
+        )
+        return self._time_travel_response(await response_from_async_events(events))
 
     def time_travel_stream(
         self,
@@ -495,10 +491,8 @@ class BoundThread:
         if event.data.get('parent_session_id') is None:
             self._record_session_id(event.data.get('session_id'))
 
-    def _time_travel_response(self, events: list[StreamEvent]) -> InvokeResponse:
-        response = response_from_stream_events(events)
-        if response.thread_id is None:
-            response = response.model_copy(update={'thread_id': self._thread_id})
+    def _time_travel_response(self, response: InvokeResponse) -> InvokeResponse:
+        response = response_with_thread_id(response, self._thread_id)
         self._record_response_session(response)
         return response
 

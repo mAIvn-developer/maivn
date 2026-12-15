@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import subprocess
 import sys
+from contextlib import suppress
 from dataclasses import dataclass
 from importlib import import_module
 from importlib.util import find_spec, module_from_spec, spec_from_file_location
@@ -360,9 +361,18 @@ def _load_agent_module(reference: str) -> ModuleType:
     # What `python app.py` already does: the file's own directory leads the
     # search path, so the developer's sibling imports resolve the same way when
     # the file is run through this CLI instead.
-    sys.path.insert(0, str(resolved.parent))
+    directory = str(resolved.parent)
+    previous = {spec.name: sys.modules[spec.name]} if spec.name in sys.modules else {}
+    sys.path.insert(0, directory)
     sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
+    try:
+        spec.loader.exec_module(module)
+    except BaseException:  # Also undo the registration if import was interrupted.
+        with suppress(ValueError):
+            sys.path.remove(directory)
+        _ = sys.modules.pop(spec.name, None)
+        sys.modules.update(previous)
+        raise
     return module
 
 

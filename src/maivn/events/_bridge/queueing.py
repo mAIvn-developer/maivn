@@ -46,7 +46,7 @@ async def enqueue_event(
         try:
             queue.put_nowait(event)
             return
-        except asyncio.QueueFull:  # noqa: PERF203 - drop-oldest retry loop
+        except asyncio.QueueFull:
             try:
                 dropped = queue.get_nowait()
             except asyncio.QueueEmpty:

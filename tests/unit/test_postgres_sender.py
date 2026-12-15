@@ -42,12 +42,26 @@ def test_invalid_projection_is_refused(columns: list[str]) -> None:
         RECEIVER + '#fragment',
         RECEIVER + '/extra',
         'https://receiver.example.com/v1/connections/conn_%27/events',
+        'https://receiver.example.com:0/v1/connections/conn_orders/events',
+        'https://receiver.example.com:65536/v1/connections/conn_orders/events',
+        'https://receiver.example.com:\u0661/v1/connections/conn_orders/events',
     ],
 )
 def test_invalid_receiver_is_refused(url: str) -> None:
     """The signing target is one explicit HTTPS canonical receiver."""
     with pytest.raises(ValueError, match='receiver'):
         postgres_sender_plan(table='public.orders', columns=['id'], receiver_url=url)
+
+
+def test_template_marker_spelling_remains_a_literal_identifier() -> None:
+    """Substitution does not interpret an identifier inserted into the template."""
+    plan = postgres_sender_plan(
+        table='public.__SENDER_ROLE__', columns=['__PRIVATE_SCHEMA__'], receiver_url=RECEIVER
+    )
+    assert '"public"."__SENDER_ROLE__"' in plan.prepare_sql
+    assert '"public"."__SENDER_ROLE__"' in plan.bind_sql
+    assert '"public"."__SENDER_ROLE__"' in plan.attach_sql
+    assert "ARRAY['__PRIVATE_SCHEMA__']" in plan.prepare_sql
 
 
 class Database:
@@ -94,6 +108,16 @@ def test_secret_is_bound_only_inside_atomic_install() -> None:
     assert all(secret not in query for query, _ in database.calls)
     assert secret not in repr(plan)
     assert database.calls[-1][0] == plan.attach_sql
+
+
+def test_invalid_utf8_secret_never_reaches_database_or_exception_context() -> None:
+    """An invalid secret is rejected before the connection sees any value."""
+    plan = postgres_sender_plan(table='public.orders', columns=['id'], receiver_url=RECEIVER)
+    database = Database()
+    with pytest.raises(ValueError, match='UTF-8 bytes') as caught:
+        asyncio.run(plan.install(database, secret=MATERIAL + '\ud800'))
+    assert caught.value.__context__ is None
+    assert not database.calls
 
 
 def test_binding_failure_rolls_back_without_attaching() -> None:

@@ -5,6 +5,9 @@ triggers, resources, artifacts, and categorical decisions.
 
 ## Install
 
+Use Python 3.11 or newer. For SDK 3.3.0, use Studio 2.7.0 or newer and
+Tools 3.1.0 or newer if you install either companion.
+
 ```bash
 pip install maivn
 ```
@@ -22,7 +25,8 @@ print(response.response)
 
 ## Documentation
 
-The public documentation lives in its own repository, **maivn-docs**, checked out
+The [public documentation](https://developer.maivn.io/docs) lives in its own
+repository, **maivn-docs**, checked out
 as `docs/` in the platform superproject. It is not part of this package and is
 not shipped in the source distribution, so a documentation fix never requires a
 release of this SDK.
@@ -30,6 +34,51 @@ release of this SDK.
 Runnable public examples live in the **maivn-examples** repository. They cover
 typed tools, structured output, conversations, swarms, privacy, human input,
 triggers, and generated files.
+
+## Streaming and slow consumers
+
+Consume `stream()` or `astream()` promptly. The local tool runner can submit
+results while your code processes earlier events. Its in-memory delivery queue
+holds at most 4,096 events and an estimated 8 MiB of queued event data. A single
+event can also exceed this budget. These limits apply to that queue only.
+
+If a limit is exceeded, the iterator delivers the events already admitted in
+order and raises `MaivnSDKError` with `error_code` equal to
+`stream_buffer_capacity_exceeded`. Treat this as an incomplete stream. Retain
+the session ID and the last processed event position for replay. Starting a new
+invocation can repeat work. Closing a stream normally disconnects the reader.
+Pass `cancel_on_close=True` to `Client.astream()` to request cancellation of an
+unfinished root invocation when the iterator closes.
+
+The event parser accepts up to 8 MiB per decoded line and 16 MiB per event
+frame, measured in UTF-8. Each non-comment field contributes one normalized
+newline to the frame size. An oversized line or frame raises a parsing error.
+These limits apply before delivery. They do not limit the memory used by the
+underlying HTTP client to decode a chunk.
+
+Each invocation can run up to 32 local tool targets at once. Calls waiting
+for dependencies do not consume a slot. A cancelled synchronous tool can
+keep running until its Python function returns. It holds its slot until then.
+SDK file and vault operations use a separate pool of up to four workers per
+process so a synchronous tool can wait for a nested file operation.
+
+For a final answer without live rendering, use `invoke()` or `ainvoke()`.
+The response includes every event position, while intermediate event bodies
+can be released as the stream advances.
+
+## Batch execution
+
+`Agent.batch()`, `Swarm.batch()`, and their async counterparts preserve input
+order. Set `max_concurrency` to a positive integer to bound outstanding calls.
+Inputs are collected before execution, and the returned list has one entry per
+input. Pending inputs no longer need their own futures or tasks.
+
+Blocking batches finish processing the inputs and raise the first failure in
+input order. Async batches stop admitting new work when an error surfaces and
+cancel and drain outstanding tasks. Cancellation cannot undo a request already
+accepted by the service. Use `return_exceptions=True` to continue after item
+errors and receive them in their original positions. Cancelling the batch
+itself still propagates cancellation to its caller.
 
 ## Encrypted local storage
 
@@ -493,6 +542,11 @@ status = client.jobs.get(job.session_id)
 # client.jobs.cancel(job.session_id) commits a stop for new work.
 ```
 
+Use `client.jobs.wait(job.session_id, timeout=30)` or await
+`client.jobs.async_wait(job.session_id, timeout=30)` to poll for a terminal
+status. A positive timeout covers in-flight status requests. A zero or negative
+timeout performs a single check. A local timeout leaves the remote job running.
+
 Async callers use `astart`, `aget`, and `acancel`. Repeating the same idempotency key
 and semantic request returns the original job; a changed request conflicts. Generated
 message IDs and timestamps do not change request identity. The expense ceiling uses
@@ -604,7 +658,7 @@ Thread list summaries remain available for legacy threads and expose the read-on
 `requires_new_session` flag; history and continuation still refuse unsafe legacy state.
 
 Use `Client.preview_redaction()` (or `apreview_redaction()`) to review the shielded
-prompt and attachments before a run. See the [private-data guide](../../docs/guides/private-data.md#preview-redaction).
+prompt and attachments before a run. See the [private-data guide](https://developer.maivn.io/docs/private-data#preview-redaction).
 
 
 ## Review redactions within a thread

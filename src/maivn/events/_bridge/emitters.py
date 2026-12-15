@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import cast
 
 from pydantic import JsonValue
@@ -204,7 +204,7 @@ async def emit_interrupt_required(
                 total_interrupts=total_interrupts,
                 input_type=input_type,
                 choices=choices,
-                timestamp=datetime.now(timezone.utc).isoformat(),
+                timestamp=datetime.now(UTC).isoformat(),
             ),
         ),
     )

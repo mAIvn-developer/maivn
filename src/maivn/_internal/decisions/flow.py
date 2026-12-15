@@ -15,7 +15,8 @@ from maivn._internal.compat.invocation import (
     EventInvocationBuilder,
     StructuredOutputInvocationBuilder,
 )
-from maivn._internal.decisions.flow_execution import DecisionStage, drain, execute, stream_execute
+from maivn._internal.concurrency import ordered_map
+from maivn._internal.decisions.flow_execution import DecisionStage, execute, stream_execute
 from maivn._internal.decisions.gates import coerce_gate
 from maivn._internal.decisions.models import DecisionRequest
 
@@ -162,25 +163,19 @@ class DecisionInvocationBuilder:
         _limit(max_concurrency)
         input_items = list(inputs)
         operations = asyncio.Semaphore(max_concurrency)
-        tasks = [
-            asyncio.create_task(
-                execute(
-                    self._scope,
-                    self._stages,
-                    self._mapper,
-                    self._output_model,
-                    item,
-                    dict(invoke_kwargs),
-                    operations,
-                )
+
+        async def one(item: object) -> DecisionInvocationResult:
+            return await execute(
+                self._scope,
+                self._stages,
+                self._mapper,
+                self._output_model,
+                item,
+                dict(invoke_kwargs),
+                operations,
             )
-            for item in input_items
-        ]
-        try:
-            return await asyncio.gather(*tasks)
-        except BaseException:
-            await drain(cast('list[asyncio.Task[object]]', tasks))
-            raise
+
+        return await ordered_map(input_items, one, max_concurrency)
 
     def stream(self, messages: object, **invoke_kwargs: object) -> Iterator[StreamEvent]:
         """Bridge live async events without buffering the stream."""

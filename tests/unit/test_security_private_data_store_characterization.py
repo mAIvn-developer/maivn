@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from threading import Event
 from types import ModuleType
 from typing import TYPE_CHECKING
 
@@ -14,6 +15,7 @@ from maivn import EncryptedFilePrivateDataStore, InMemoryPrivateDataStore
 from maivn._internal.private_data_store import merged_private_data, persistable_pairs
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 _MATERIAL = b'k' * 32
@@ -162,6 +164,73 @@ def test_encrypted_store_forget_purges_the_thread_record(
     vault = _opened(native)
     asyncio.run(store.forget('thread-9'))
     assert vault.calls[-1] == ('purge', 'sdk', 'thread-9')
+
+
+def _assert_only_cancellation_context(error: BaseException) -> None:
+    # A task cancellation can be chained to the source cancellation.
+    pending = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        assert isinstance(current, asyncio.CancelledError)
+        assert not current.args
+        links = current.__cause__, current.__context__
+        pending.extend(link for link in links if link is not None)
+
+
+@pytest.mark.parametrize('operation', ['remember', 'forget', 'failed_remember'])
+def test_cancelled_native_mutation_settles_before_later_changes(
+    native: type[FakeLocalVault],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+) -> None:
+    """A cancelled SDK mutation cannot finish after the caller's next change."""
+    store = EncryptedFilePrivateDataStore(str(tmp_path), _MATERIAL)
+    vault = _opened(native)
+    entered = Event()
+    release = Event()
+    is_forget = operation == 'forget'
+    native_method = 'purge' if is_forget else 'merge_value_map'
+    perform: Callable[..., None] = getattr(vault, native_method)
+
+    def blocked(tenant: str, record: str, *payload: bytes) -> None:
+        entered.set()
+        if not release.wait(timeout=3):
+            message = 'synthetic native wait expired'
+            raise NativeFailureError(message)
+        if operation == 'failed_remember':
+            message = 'synthetic private diagnostic'
+            raise NativeFailureError(message)
+        perform(tenant, record, *payload)
+
+    monkeypatch.setattr(vault, native_method, blocked)
+
+    async def exercise() -> None:
+        mutation = asyncio.create_task(
+            store.forget('thread') if is_forget else store.remember('thread', {'value': 'initial'})
+        )
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            mutation.cancel()
+            await asyncio.sleep(0)
+            assert not mutation.done()
+        finally:
+            release.set()
+            with pytest.raises(asyncio.CancelledError) as caught:
+                await mutation
+        _assert_only_cancellation_context(caught.value)
+        if is_forget:
+            await store.remember('thread', {'value': 'later'})
+            assert await store.resolve('thread', ()) == {'value': 'later'}
+        else:
+            await store.forget('thread')
+            assert await store.resolve('thread', ()) == {}
+
+    asyncio.run(exercise())
 
 
 def test_from_native_wraps_an_opened_vault_without_reopening(

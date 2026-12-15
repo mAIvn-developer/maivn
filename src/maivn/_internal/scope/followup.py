@@ -14,7 +14,7 @@ from maivn._internal.compat.invocation import (
     response_from_stream_events,
 )
 from maivn._internal.models import RunOptions
-from maivn._internal.scope.options import response_with_thread_id
+from maivn._internal.stream_response import response_from_async_events, response_with_thread_id
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
@@ -78,8 +78,7 @@ class FollowupInvocationBuilder:
 
     async def ainvoke(self, messages: SdkMessagesInput, **kwargs: Any) -> InvokeResponse:
         """Forward the complete asynchronous invoke surface with follow-up policy."""
-        events = [event async for event in self.astream(messages, **kwargs)]
-        response = response_from_stream_events(events)
+        response = await response_from_async_events(self.astream(messages, **kwargs))
         structured_output = kwargs.get('structured_output')
         model = structured_output if isinstance(structured_output, type) else None
         return coerce_structured_response(

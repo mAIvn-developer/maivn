@@ -6,7 +6,7 @@ import copy
 import warnings
 from collections.abc import Callable, Mapping, Sequence
 from inspect import Parameter, signature, unwrap
-from typing import TYPE_CHECKING, Literal, NoReturn, TypeAlias, cast, get_type_hints
+from typing import TYPE_CHECKING, Literal, NoReturn, TypeAlias, cast, get_args, get_type_hints
 from uuid import uuid4
 
 from maivn_contracts.runtime.customer_scope import memory_owner_user_id
@@ -29,6 +29,7 @@ from maivn._internal.compat.decorators import (
 from maivn._internal.compat.options import SystemToolsConfig
 from maivn._internal.config import DEFAULT_TOOL_EXECUTION_TIMEOUT
 from maivn._internal.errors import ConfigurationError
+from maivn._internal.models import ModelDirective
 from maivn._internal.tool_authority import registration_safety_labels
 from maivn.messages import to_contract_messages
 
@@ -117,7 +118,12 @@ def run_config_payload(options: RunOptions) -> JsonObject:
     _set_optional(payload, 'swarm_id', options.swarm_id)
     _set_optional(payload, 'client_timezone', options.client_timezone)
     _set_optional(payload, 'sdk_deployment_timezone', options.sdk_deployment_timezone)
-    _set_optional(payload, 'model_directive', options.model_directive)
+    # The service also accepts legacy payloads whose model is only a default.
+    # Pin exact SDK choices explicitly, just as a per-call model override does.
+    directive = options.model_directive
+    if directive is None and options.model not in get_args(ModelDirective):
+        directive = 'force'
+    _set_optional(payload, 'model_directive', directive)
     _set_optional(payload, 'routing_preference', options.routing_preference)
     _set_optional(payload, 'max_expense_usd', options.max_expense_usd)
     _set_optional(payload, 'system_model_choices', options.system_model_choices)

@@ -352,7 +352,7 @@ class SystemToolsConfig(BaseModel):
         return metadata
 
 
-class AuthMode(str, Enum):
+class AuthMode(str, Enum):  # noqa: UP042 - Preserve public MRO and formatting.
     """Supported authentication flows for a toolset or provider."""
 
     NONE = 'none'
@@ -367,7 +367,7 @@ class AuthMode(str, Enum):
     CUSTOM = 'custom'
 
 
-class ProviderCapability(str, Enum):
+class ProviderCapability(str, Enum):  # noqa: UP042 - Preserve public MRO and formatting.
     """Standard capability flags a toolset may advertise."""
 
     READ = 'read'

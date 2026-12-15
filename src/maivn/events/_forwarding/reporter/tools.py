@@ -13,6 +13,8 @@ from maivn.events._forwarding.payload import (
     normalize_tool_type,
     normalized_text,
     string_value,
+    system_tool_id,
+    tool_duration_ms,
 )
 from maivn.events._forwarding.state import (
     NormalizedEventForwardingState,
@@ -89,36 +91,6 @@ def forward_tool_event(
 
     normalized_status = normalize_tool_status(tool.status)
     normalized_type = normalize_tool_type(tool.tool_type)
-    if normalized_type == 'system':
-        _remember_tool_payload_context(state, tool=tool, tool_type=normalized_type)
-        if normalized_status == 'executing':
-            tool_reporter.report_tool_start(
-                tool.tool_name,
-                tool.tool_id,
-                normalized_type,
-                tool.agent_name,
-                tool.args,
-                tool.swarm_name,
-                tool.private_data_keys,
-            )
-            return
-        if normalized_status == 'completed':
-            tool_reporter.report_tool_complete(
-                tool.tool_id, elapsed_ms=tool.duration_ms, result=tool.result
-            )
-            clear_tool_state(state, tool.tool_id)
-            return
-        if normalized_status == 'failed':
-            tool_reporter.report_tool_error(
-                tool.tool_name,
-                tool.error or 'Unknown error',
-                event_id=tool.tool_id,
-                elapsed_ms=tool.duration_ms,
-            )
-            clear_tool_state(state, tool.tool_id)
-            return
-        return
-
     if normalized_type == 'model':
         if normalized_status == 'completed':
             tool_reporter.report_model_tool_complete(
@@ -209,11 +181,8 @@ def forward_system_tool_chunk(
     state: NormalizedEventForwardingState,
 ) -> None:
     tool_reporter = cast('ToolEventReporter', reporter)
-    tool = event.tool
     chunk = event.chunk
-    tool_id = normalized_text(payload.get('tool_id')) or normalized_text(
-        tool.id if tool is not None else None
-    )
+    tool_id = system_tool_id(payload, event.tool)
     if not tool_id:
         return
 
@@ -248,15 +217,13 @@ def forward_system_tool_complete(
 ) -> None:
     tool_reporter = cast('ToolEventReporter', reporter)
     tool = event.tool
-    tool_id = normalized_text(payload.get('tool_id')) or normalized_text(
-        tool.id if tool is not None else None
-    )
+    tool_id = system_tool_id(payload, tool)
     if not tool_id:
         return
 
     tool_reporter.report_tool_complete(
         tool_id,
-        elapsed_ms=_duration_ms(payload, tool),
+        elapsed_ms=tool_duration_ms(payload, tool),
         result=payload.get('result', cast('object', tool.result) if tool is not None else None),
     )
     clear_tool_state(state, tool_id)
@@ -271,9 +238,7 @@ def forward_system_tool_error(
 ) -> None:
     tool_reporter = cast('ToolEventReporter', reporter)
     tool = event.tool
-    tool_id = normalized_text(payload.get('tool_id')) or normalized_text(
-        tool.id if tool is not None else None
-    )
+    tool_id = system_tool_id(payload, tool)
     if not tool_id:
         return
 
@@ -290,7 +255,7 @@ def forward_system_tool_error(
         tool_name,
         error or 'Unknown error',
         event_id=tool_id,
-        elapsed_ms=_duration_ms(payload, tool),
+        elapsed_ms=tool_duration_ms(payload, tool),
     )
     clear_tool_state(state, tool_id)
 
@@ -314,13 +279,6 @@ def _remember_tool_payload_context(
         agent_name=tool.agent_name,
         swarm_name=tool.swarm_name,
     )
-
-
-def _duration_ms(payload: EventPayload, tool: object | None) -> int | None:
-    value = payload.get('duration_ms')
-    if value is None and tool is not None:
-        value = getattr(tool, 'duration_ms', None)
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
 
 
 __all__ = [

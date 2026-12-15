@@ -41,7 +41,7 @@ def _final_sse() -> httpx.Response:
     )
 
 
-def _sent_model(agent_model: str, options: RunOptions) -> tuple[str, object]:
+def _sent_model(agent_model: str | None, options: RunOptions) -> tuple[str, object]:
     """Return the invoke request's ``model`` and ``run_config.model_directive``."""
     bodies: list[JsonObject] = []
 
@@ -59,7 +59,10 @@ def _sent_model(agent_model: str, options: RunOptions) -> tuple[str, object]:
         transport=httpx.MockTransport(handler),
         private_data_store=None,
     )
-    Agent(name='opts', client=client, model=agent_model).invoke('hello', options=options)
+    if agent_model is None:
+        client.invoke('hello', options=options)
+    else:
+        Agent(name='opts', client=client, model=agent_model).invoke('hello', options=options)
     (body,) = bodies
     return body['model'], body['run_config'].get('model_directive')
 
@@ -68,7 +71,7 @@ def _sent_model(agent_model: str, options: RunOptions) -> tuple[str, object]:
     ('agent_model', 'expected'),
     [
         ('fast', ('auto', 'fast')),
-        ('vendor/exact-model', ('vendor/exact-model', None)),
+        ('vendor/exact-model', ('vendor/exact-model', 'force')),
     ],
 )
 def test_options_without_a_model_keep_the_agent_model(
@@ -96,5 +99,24 @@ def test_an_explicit_exact_model_overrides_the_agent_tier() -> None:
     """A caller-set exact model id is sent unchanged, exactly as the caller's options say."""
     assert _sent_model('fast', RunOptions(model='vendor/other-model')) == (
         'vendor/other-model',
-        None,
+        'force',
     )
+
+
+def test_client_exact_model_requires_a_forced_response_route() -> None:
+    """A model name alone is an Auto hint to older servers. Send an explicit pin."""
+    options = RunOptions(model='vendor/review-model', reasoning='max', max_cycles=1)
+    assert _sent_model(None, options) == ('vendor/review-model', 'force')
+    assert options.model_directive is None
+
+
+@pytest.mark.parametrize('tier', ['auto', 'fast', 'balanced', 'max', 'ultra'])
+def test_client_named_tiers_are_not_forced_ids(tier: str) -> None:
+    """The service continues to interpret plain tier names."""
+    assert _sent_model(None, RunOptions(model=tier)) == (tier, None)
+
+
+def test_client_explicit_directive_takes_priority_over_model_name() -> None:
+    """Keep explicit automatic routing for callers that supply a default model too."""
+    options = RunOptions(model='vendor/default', model_directive='auto')
+    assert _sent_model(None, options) == ('vendor/default', 'auto')

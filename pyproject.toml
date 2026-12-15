@@ -4,17 +4,16 @@ build-backend = 'hatchling.build'
 
 [project]
 name = 'maivn'
-version = '3.2.0'
+version = '3.3.0'
 description = 'Python SDK for mAIvn Platform v2.'
 readme = 'README.md'
-requires-python = '>=3.10'
+requires-python = '>=3.11'
 license = 'Apache-2.0'
 license-files = ['LICENSE', 'NOTICE']
 dependencies = [
   'croniter>=2.0.1',
   'httpx>=0.28',
   'maivn-contracts>=0.1.9,<0.2',
-  'orjson>=3',
   'private-data-vault>=0.1.2,<0.2',
   'pydantic>=2.13.5',
   'pydantic-settings>=2',
@@ -76,7 +75,7 @@ testpaths = [
 
 [tool.ruff]
 line-length = 100
-target-version = 'py310'
+target-version = 'py311'
 
 [tool.ruff.format]
 quote-style = 'single'
@@ -137,7 +136,7 @@ runtime-evaluated-base-classes = ['pydantic.BaseModel']
 ]
 
 [tool.basedpyright]
-pythonVersion = '3.10'
+pythonVersion = '3.11'
 typeCheckingMode = 'strict'
 reportUnnecessaryTypeIgnoreComment = 'error'
 include = [

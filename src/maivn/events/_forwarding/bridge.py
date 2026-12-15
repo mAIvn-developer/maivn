@@ -7,7 +7,8 @@ from typing import TYPE_CHECKING, Protocol, cast
 from .payload import (
     EventPayload,
     ToolPayload,
-    coerce_mapping,
+    extract_assignment_payload,
+    extract_enrichment_payload,
     extract_tool_payload,
     float_value,
     integer_value,
@@ -17,6 +18,8 @@ from .payload import (
     normalized_text,
     string_list,
     string_value,
+    system_tool_id,
+    tool_duration_ms,
 )
 from .state import NormalizedEventForwardingState, clear_tool_state, remember_tool_context
 
@@ -188,33 +191,20 @@ async def _forward_agent_assignment(
     state: NormalizedEventForwardingState,
 ) -> None:
     _ = state
-    assignment = event.assignment
-    agent_name = normalized_text(payload.get('agent_name')) or normalized_text(
-        assignment.agent_name if assignment is not None else None
-    )
-    status = normalized_text(payload.get('status')) or normalized_text(
-        assignment.status if assignment is not None else None
-    )
-    if not agent_name or not status:
+    assignment = extract_assignment_payload(event, payload=payload)
+    if assignment is None:
         return
 
     await bridge.emit_agent_assignment(
-        agent_name=agent_name,
-        status=status,
-        assignment_id=normalized_text(payload.get('assignment_id'))
-        or normalized_text(assignment.id if assignment is not None else None),
-        swarm_name=normalized_text(payload.get('swarm_name'))
-        or normalized_text(assignment.swarm_name if assignment is not None else None),
-        task=normalized_text(payload.get('task'))
-        or normalized_text(assignment.task if assignment is not None else None),
-        error=normalized_text(payload.get('error'))
-        or normalized_text(assignment.error if assignment is not None else None),
-        result=payload.get(
-            'result',
-            cast('object', assignment.result) if assignment is not None else None,
-        ),
-        use_as_final_output=payload.get('use_as_final_output') is True,
-        is_subagent=payload.get('is_subagent') is True,
+        agent_name=assignment.agent_name,
+        status=assignment.status,
+        assignment_id=assignment.assignment_id,
+        swarm_name=assignment.swarm_name,
+        task=assignment.task,
+        error=assignment.error,
+        result=assignment.result,
+        use_as_final_output=assignment.use_as_final_output,
+        is_subagent=assignment.is_subagent,
     )
 
 
@@ -226,30 +216,18 @@ async def _forward_enrichment(
     state: NormalizedEventForwardingState,
 ) -> None:
     _ = state
-    enrichment = event.enrichment
-    scope = event.scope
-    phase = normalized_text(payload.get('phase')) or normalized_text(
-        enrichment.phase if enrichment is not None else None
-    )
-    message = normalized_text(payload.get('message')) or normalized_text(
-        enrichment.message if enrichment is not None else None
-    )
-    if not phase:
+    enrichment = extract_enrichment_payload(event, payload=payload)
+    if enrichment is None:
         return
 
     await bridge.emit_enrichment(
-        phase=phase,
-        message=message or phase,
-        scope_id=normalized_text(payload.get('scope_id'))
-        or normalized_text(scope.id if scope is not None else None),
-        scope_name=normalized_text(payload.get('scope_name'))
-        or normalized_text(scope.name if scope is not None else None),
-        scope_type=normalized_text(payload.get('scope_type'))
-        or normalized_text(scope.type if scope is not None else None),
-        memory=coerce_mapping(payload.get('memory'))
-        or coerce_mapping(cast('object', enrichment.memory) if enrichment is not None else None),
-        redaction=coerce_mapping(payload.get('redaction'))
-        or coerce_mapping(cast('object', enrichment.redaction) if enrichment is not None else None),
+        phase=enrichment.phase,
+        message=enrichment.message,
+        scope_id=enrichment.scope_id,
+        scope_name=enrichment.scope_name,
+        scope_type=enrichment.scope_type,
+        memory=enrichment.memory,
+        redaction=enrichment.redaction,
     )
 
 
@@ -284,20 +262,7 @@ async def _forward_tool_event(
             clear_tool_state(state, tool.tool_id)
         return
 
-    if normalized_type == 'model':
-        if normalized_status in _TERMINAL_TOOL_STATUSES:
-            await bridge.emit_tool_event(
-                tool_name=tool.tool_name,
-                tool_id=tool.tool_id,
-                status=normalized_status,
-                args=tool.args,
-                result=tool.result,
-                error=tool.error,
-                agent_name=tool.agent_name,
-                swarm_name=tool.swarm_name,
-                tool_type='model',
-            )
-            clear_tool_state(state, tool.tool_id)
+    if normalized_type == 'model' and normalized_status not in _TERMINAL_TOOL_STATUSES:
         return
 
     await bridge.emit_tool_event(
@@ -310,12 +275,15 @@ async def _forward_tool_event(
         agent_name=tool.agent_name,
         swarm_name=tool.swarm_name,
         tool_type=normalized_type,
+        duration_ms=tool.duration_ms,
     )
-    if normalized_status == 'completed' and tool.result is not None:
+    if normalized_type != 'model' and normalized_status == 'completed' and tool.result is not None:
         # Frontends read tool results from ``system_tool_complete``. Before 3.1 the
         # server's echo of a local tool's outcome reached them that way because it
         # was typed ``system``; now it keeps its real type, so send the result too.
-        await bridge.emit_system_tool_complete(tool_id=tool.tool_id, result=tool.result)
+        await bridge.emit_system_tool_complete(
+            tool_id=tool.tool_id, result=tool.result, duration_ms=tool.duration_ms
+        )
     if normalized_status in _TERMINAL_TOOL_STATUSES:
         clear_tool_state(state, tool.tool_id)
 
@@ -356,11 +324,8 @@ async def _forward_system_tool_chunk(
     state: NormalizedEventForwardingState,
 ) -> None:
     _ = state
-    tool = event.tool
     chunk = event.chunk
-    tool_id = normalized_text(payload.get('tool_id')) or normalized_text(
-        tool.id if tool is not None else None
-    )
+    tool_id = system_tool_id(payload, event.tool)
     text = string_value(payload.get('text')) or string_value(
         chunk.text if chunk is not None else None
     )
@@ -383,15 +348,14 @@ async def _forward_system_tool_complete(
     state: NormalizedEventForwardingState,
 ) -> None:
     tool = event.tool
-    tool_id = normalized_text(payload.get('tool_id')) or normalized_text(
-        tool.id if tool is not None else None
-    )
+    tool_id = system_tool_id(payload, tool)
     if not tool_id:
         return
 
     await bridge.emit_system_tool_complete(
         tool_id=tool_id,
         result=payload.get('result', cast('object', tool.result) if tool is not None else None),
+        duration_ms=tool_duration_ms(payload, tool),
     )
     clear_tool_state(state, tool_id)
 
@@ -404,9 +368,7 @@ async def _forward_system_tool_error(
     state: NormalizedEventForwardingState,
 ) -> None:
     tool = event.tool
-    tool_id = normalized_text(payload.get('tool_id')) or normalized_text(
-        tool.id if tool is not None else None
-    )
+    tool_id = system_tool_id(payload, tool)
     context = state.tool_context_by_id.get(tool_id or '')
     tool_name = (
         context.name
@@ -425,6 +387,7 @@ async def _forward_system_tool_error(
         tool_type='system',
         agent_name=context.agent_name if context is not None else None,
         swarm_name=context.swarm_name if context is not None else None,
+        duration_ms=tool_duration_ms(payload, tool),
     )
     clear_tool_state(state, tool_id)
 
@@ -443,7 +406,9 @@ async def _emit_system_tool_event(bridge: EventBridge, tool: ToolPayload, status
         )
         return
     if status == 'completed':
-        await bridge.emit_system_tool_complete(tool_id=tool.tool_id, result=tool.result)
+        await bridge.emit_system_tool_complete(
+            tool_id=tool.tool_id, result=tool.result, duration_ms=tool.duration_ms
+        )
         return
     if status == 'failed':
         await bridge.emit_tool_event(
@@ -456,6 +421,7 @@ async def _emit_system_tool_event(bridge: EventBridge, tool: ToolPayload, status
             agent_name=tool.agent_name,
             swarm_name=tool.swarm_name,
             tool_type='system',
+            duration_ms=tool.duration_ms,
         )
 
 

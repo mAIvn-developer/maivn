@@ -29,8 +29,7 @@ from maivn.events._models import RawSSEEvent
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
-
-    from typing_extensions import Self
+    from typing import Self
 
     from maivn._internal.tool_runtime import HookFiring
 

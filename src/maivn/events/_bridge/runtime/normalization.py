@@ -1,8 +1,8 @@
+"""Normalize known bridge packets while retaining their pass-through fields."""
+
 from __future__ import annotations
 
-from typing import cast
-
-from pydantic import JsonValue
+from typing import TYPE_CHECKING, cast
 
 from maivn._internal.reporting.app_event_payloads import (
     build_agent_assignment_payload,
@@ -25,13 +25,67 @@ from .helpers import (
     merge_extra_fields,
     normalize_key_part,
     normalize_text,
+    read_tool_duration_ms,
 )
-from .identity import AssignmentAndScopeResolver, BridgeIdentityState, ToolIdentityResolver
+from .identity import AssignmentAndScopeResolver, ToolIdentityResolver
 
-# MARK: Payload Normalization
+if TYPE_CHECKING:
+    from collections.abc import Callable
+    from typing import ClassVar
+
+    from pydantic import JsonValue
+
+    from maivn.events._normalize.context import ParticipantKwargs
+
+    from .identity import BridgeIdentityState
+
 
 EventPayload = dict[str, object]
-JsonObject = dict[str, JsonValue]
+JsonObject = dict[str, 'JsonValue']
+
+
+class _PayloadFields:
+    """Read the flat and nested representations used by a known packet."""
+
+    def __init__(self, data: EventPayload, nested: str) -> None:
+        self.flat = data
+        self.nested = coerce_mapping(data.get(nested)) or {}
+
+    def normalized_text(self, key: str, nested_key: str | None = None) -> str | None:
+        return normalize_text(self.flat.get(key)) or normalize_text(
+            self.nested.get(nested_key or key)
+        )
+
+    def text(self, key: str, nested_key: str | None = None) -> str | None:
+        return coerce_text(self.flat.get(key)) or coerce_text(self.nested.get(nested_key or key))
+
+    def mapping(self, key: str, nested_key: str | None = None) -> EventPayload | None:
+        return coerce_mapping(self.flat.get(key)) or coerce_mapping(
+            self.nested.get(nested_key or key)
+        )
+
+    def value(self, key: str) -> JsonValue:
+        return cast('JsonValue', self.flat.get(key, self.nested.get(key)))
+
+    def integer(self, key: str, nested_key: str) -> int | None:
+        value = self.flat.get(key)
+        if not isinstance(value, int):
+            value = self.nested.get(nested_key)
+        return value if isinstance(value, int) else None
+
+    def choices(self) -> list[str] | None:
+        value = self.flat.get('choices')
+        if not isinstance(value, list):
+            value = self.nested.get('choices')
+        return cast('list[str]', value) if isinstance(value, list) else None
+
+
+def _participant_fields(data: EventPayload) -> ParticipantKwargs:
+    return {
+        'participant_key': normalize_text(data.get('participant_key')),
+        'participant_name': normalize_text(data.get('participant_name')),
+        'participant_role': normalize_text(data.get('participant_role')),
+    }
 
 
 class BridgePayloadNormalizer:
@@ -43,342 +97,197 @@ class BridgePayloadNormalizer:
         )
 
     def normalize_payload(self, event_type: str, data: EventPayload) -> EventPayload:
-        normalized_event_type = normalize_key_part(event_type) or event_type
-        participant_key = normalize_text(data.get('participant_key'))
-        participant_name = normalize_text(data.get('participant_name'))
-        participant_role = normalize_text(data.get('participant_role'))
+        normalizer = self._NORMALIZERS.get(normalize_key_part(event_type) or event_type)
+        if normalizer is None:
+            return data
+        return merge_extra_fields(cast('EventPayload', normalizer(self, data)), data)
 
-        if normalized_event_type == 'tool_event':
-            tool_payload = coerce_mapping(data.get('tool')) or {}
-            tool_name = normalize_text(data.get('tool_name')) or normalize_text(
-                tool_payload.get('name')
-            )
-            tool_id = normalize_text(data.get('tool_id')) or normalize_text(tool_payload.get('id'))
-            status = normalize_text(data.get('status')) or normalize_text(
-                tool_payload.get('status')
-            )
-            tool_type = normalize_text(data.get('tool_type')) or normalize_text(
-                tool_payload.get('type')
-            )
-            args = coerce_mapping(data.get('args')) or coerce_mapping(tool_payload.get('args'))
-            result = data.get('result', tool_payload.get('result'))
-            error = normalize_text(data.get('error')) or normalize_text(tool_payload.get('error'))
-            agent_name = normalize_text(data.get('agent_name'))
-            swarm_name = normalize_text(data.get('swarm_name'))
-            canonical_tool_id = self._tool_resolver.resolve_tool_id(
-                tool_name=tool_name or 'tool',
-                tool_id=tool_id or build_fallback_id('tool', tool_name),
-                status=status or 'executing',
-                args=args,
-                agent_name=agent_name,
-                swarm_name=swarm_name,
-                tool_type=tool_type,
-            )
-            return merge_extra_fields(
-                cast(
-                    'EventPayload',
-                    build_tool_event_payload(
-                        tool_name=tool_name or 'tool',
-                        tool_id=canonical_tool_id,
-                        status=status or 'executing',
-                        args=args,
-                        result=cast('JsonValue', result),
-                        error=error,
-                        agent_name=agent_name,
-                        swarm_name=swarm_name,
-                        tool_type=tool_type,
-                        participant_key=participant_key,
-                        participant_name=participant_name,
-                        participant_role=participant_role,
-                    ),
-                ),
-                data,
-            )
+    def _normalize_tool_event(self, data: EventPayload) -> JsonObject:
+        fields = _PayloadFields(data, 'tool')
+        tool_name = fields.normalized_text('tool_name', 'name')
+        tool_id = fields.normalized_text('tool_id', 'id')
+        status = fields.normalized_text('status') or 'executing'
+        tool_type = fields.normalized_text('tool_type', 'type')
+        args = fields.mapping('args')
+        agent_name = normalize_text(data.get('agent_name'))
+        swarm_name = normalize_text(data.get('swarm_name'))
+        canonical_tool_id = self._tool_resolver.resolve_tool_id(
+            tool_name=tool_name or 'tool',
+            tool_id=tool_id or build_fallback_id('tool', tool_name),
+            status=status,
+            args=args,
+            agent_name=agent_name,
+            swarm_name=swarm_name,
+            tool_type=tool_type,
+        )
+        return build_tool_event_payload(
+            tool_name=tool_name or 'tool',
+            tool_id=canonical_tool_id,
+            status=status,
+            args=args,
+            result=fields.value('result'),
+            error=fields.normalized_text('error'),
+            agent_name=agent_name,
+            swarm_name=swarm_name,
+            tool_type=tool_type,
+            duration_ms=read_tool_duration_ms(data, fields.nested),
+            **_participant_fields(data),
+        )
 
-        if normalized_event_type == 'system_tool_start':
-            tool_payload = coerce_mapping(data.get('tool')) or {}
-            tool_type = normalize_text(data.get('tool_type')) or normalize_text(
-                tool_payload.get('name')
-            )
-            tool_id = normalize_text(data.get('tool_id')) or normalize_text(tool_payload.get('id'))
-            params = coerce_mapping(data.get('params')) or coerce_mapping(tool_payload.get('args'))
-            agent_name = normalize_text(data.get('agent_name'))
-            swarm_name = normalize_text(data.get('swarm_name'))
-            canonical_tool_id = self._tool_resolver.resolve_tool_id(
-                tool_name=tool_type or 'system_tool',
-                tool_id=tool_id or build_fallback_id('system_tool', tool_type),
-                status='executing',
-                args=params,
-                agent_name=agent_name,
-                swarm_name=swarm_name,
-                tool_type='system',
-            )
-            return merge_extra_fields(
-                cast(
-                    'EventPayload',
-                    build_system_tool_start_payload(
-                        tool_type=tool_type or 'system_tool',
-                        tool_id=canonical_tool_id,
-                        params=params,
-                        agent_name=agent_name,
-                        swarm_name=swarm_name,
-                    ),
-                ),
-                data,
-            )
+    def _normalize_system_tool_start(self, data: EventPayload) -> JsonObject:
+        fields = _PayloadFields(data, 'tool')
+        tool_type = fields.normalized_text('tool_type', 'name')
+        tool_id = fields.normalized_text('tool_id', 'id')
+        params = fields.mapping('params', 'args')
+        agent_name = normalize_text(data.get('agent_name'))
+        swarm_name = normalize_text(data.get('swarm_name'))
+        canonical_tool_id = self._tool_resolver.resolve_tool_id(
+            tool_name=tool_type or 'system_tool',
+            tool_id=tool_id or build_fallback_id('system_tool', tool_type),
+            status='executing',
+            args=params,
+            agent_name=agent_name,
+            swarm_name=swarm_name,
+            tool_type='system',
+        )
+        return build_system_tool_start_payload(
+            tool_type=tool_type or 'system_tool',
+            tool_id=canonical_tool_id,
+            params=params,
+            agent_name=agent_name,
+            swarm_name=swarm_name,
+        )
 
-        if normalized_event_type == 'system_tool_chunk':
-            tool_payload = coerce_mapping(data.get('tool')) or {}
-            tool_id = normalize_text(data.get('tool_id')) or normalize_text(tool_payload.get('id'))
-            canonical_tool_id = self._identity_state.tool_id_aliases.get(
-                tool_id or '',
-                tool_id or 'system_tool',
-            )
-            progress_value = data.get('progress')
-            progress = (
-                cast('float', progress_value) if isinstance(progress_value, (int, float)) else None
-            )
-            return merge_extra_fields(
-                cast(
-                    'EventPayload',
-                    build_system_tool_chunk_payload(
-                        tool_id=canonical_tool_id,
-                        text=coerce_text(data.get('text')) or '',
-                        progress=progress,
-                    ),
-                ),
-                data,
-            )
+    def _system_tool_id(self, fields: _PayloadFields) -> str:
+        tool_id = fields.normalized_text('tool_id', 'id')
+        return self._identity_state.tool_id_aliases.get(tool_id or '', tool_id or 'system_tool')
 
-        if normalized_event_type == 'system_tool_complete':
-            tool_payload = coerce_mapping(data.get('tool')) or {}
-            tool_id = normalize_text(data.get('tool_id')) or normalize_text(tool_payload.get('id'))
-            canonical_tool_id = self._identity_state.tool_id_aliases.get(
-                tool_id or '',
-                tool_id or 'system_tool',
-            )
-            return merge_extra_fields(
-                cast(
-                    'EventPayload',
-                    build_system_tool_complete_payload(
-                        tool_id=canonical_tool_id,
-                        result=cast('JsonValue', data.get('result', tool_payload.get('result'))),
-                    ),
-                ),
-                data,
-            )
+    def _normalize_system_tool_chunk(self, data: EventPayload) -> JsonObject:
+        fields = _PayloadFields(data, 'tool')
+        progress_value = data.get('progress')
+        progress = (
+            cast('float', progress_value) if isinstance(progress_value, (int, float)) else None
+        )
+        return build_system_tool_chunk_payload(
+            tool_id=self._system_tool_id(fields),
+            text=coerce_text(data.get('text')) or '',
+            progress=progress,
+        )
 
-        if normalized_event_type == 'assistant_chunk':
-            assistant_payload = coerce_mapping(data.get('assistant')) or {}
-            return merge_extra_fields(
-                cast(
-                    'EventPayload',
-                    build_assistant_chunk_payload(
-                        assistant_id=normalize_text(data.get('assistant_id'))
-                        or normalize_text(assistant_payload.get('id'))
-                        or 'assistant',
-                        text=coerce_text(data.get('text'))
-                        or coerce_text(assistant_payload.get('delta'))
-                        or '',
-                        participant_key=participant_key,
-                        participant_name=participant_name,
-                        participant_role=participant_role,
-                    ),
-                ),
-                data,
-            )
+    def _normalize_system_tool_complete(self, data: EventPayload) -> JsonObject:
+        fields = _PayloadFields(data, 'tool')
+        return build_system_tool_complete_payload(
+            tool_id=self._system_tool_id(fields),
+            result=fields.value('result'),
+            duration_ms=read_tool_duration_ms(data, fields.nested),
+        )
 
-        if normalized_event_type == 'status_message':
-            status_payload = coerce_mapping(data.get('status')) or {}
-            assistant_payload = coerce_mapping(data.get('assistant')) or {}
-            return merge_extra_fields(
-                cast(
-                    'EventPayload',
-                    build_status_message_payload(
-                        assistant_id=normalize_text(data.get('assistant_id'))
-                        or normalize_text(assistant_payload.get('id'))
-                        or 'assistant',
-                        message=coerce_text(data.get('message'))
-                        or coerce_text(status_payload.get('message'))
-                        or '',
-                    ),
-                ),
-                data,
-            )
+    def _normalize_assistant_chunk(self, data: EventPayload) -> JsonObject:
+        fields = _PayloadFields(data, 'assistant')
+        return build_assistant_chunk_payload(
+            assistant_id=fields.normalized_text('assistant_id', 'id') or 'assistant',
+            text=fields.text('text', 'delta') or '',
+            **_participant_fields(data),
+        )
 
-        if normalized_event_type == 'interrupt_required':
-            interrupt_payload = coerce_mapping(data.get('interrupt')) or {}
-            interrupt_number_value = data.get('interrupt_number')
-            if not isinstance(interrupt_number_value, int):
-                interrupt_number_value = interrupt_payload.get('number')
-            interrupt_number = (
-                interrupt_number_value if isinstance(interrupt_number_value, int) else None
-            )
-            total_interrupts_value = data.get('total_interrupts')
-            if not isinstance(total_interrupts_value, int):
-                total_interrupts_value = interrupt_payload.get('total')
-            total_interrupts = (
-                total_interrupts_value if isinstance(total_interrupts_value, int) else None
-            )
-            choices_value = data.get('choices')
-            if not isinstance(choices_value, list):
-                choices_value = interrupt_payload.get('choices')
-            choices = cast('list[str]', choices_value) if isinstance(choices_value, list) else None
-            return merge_extra_fields(
-                cast(
-                    'EventPayload',
-                    build_interrupt_required_payload(
-                        interrupt_id=normalize_text(data.get('interrupt_id'))
-                        or normalize_text(interrupt_payload.get('id'))
-                        or build_fallback_id('interrupt'),
-                        data_key=normalize_text(data.get('data_key'))
-                        or normalize_text(interrupt_payload.get('data_key'))
-                        or 'input',
-                        prompt=coerce_text(data.get('prompt'))
-                        or coerce_text(interrupt_payload.get('prompt'))
-                        or 'Input required.',
-                        tool_name=normalize_text(data.get('tool_name'))
-                        or normalize_text(interrupt_payload.get('tool_name')),
-                        arg_name=normalize_text(data.get('arg_name'))
-                        or normalize_text(interrupt_payload.get('arg_name')),
-                        checkpoint_id=normalize_text(data.get('checkpoint_id'))
-                        or normalize_text(interrupt_payload.get('checkpoint_id')),
-                        assignment_id=normalize_text(data.get('assignment_id'))
-                        or normalize_text(interrupt_payload.get('assignment_id')),
-                        interrupt_number=interrupt_number,
-                        total_interrupts=total_interrupts,
-                        input_type=normalize_text(data.get('input_type'))
-                        or normalize_text(interrupt_payload.get('input_type')),
-                        choices=choices,
-                        timestamp=normalize_text(data.get('timestamp')),
-                    ),
-                ),
-                data,
-            )
+    def _normalize_status_message(self, data: EventPayload) -> JsonObject:
+        assistant = _PayloadFields(data, 'assistant')
+        status = _PayloadFields(data, 'status')
+        return build_status_message_payload(
+            assistant_id=assistant.normalized_text('assistant_id', 'id') or 'assistant',
+            message=status.text('message') or '',
+        )
 
-        if normalized_event_type == 'agent_assignment':
-            assignment_payload = coerce_mapping(data.get('assignment')) or {}
-            agent_name = normalize_text(data.get('agent_name')) or normalize_text(
-                assignment_payload.get('agent_name')
-            )
-            swarm_name = normalize_text(data.get('swarm_name')) or normalize_text(
-                assignment_payload.get('swarm_name')
-            )
-            canonical_assignment_id = self._assignment_scope_resolver.resolve_agent_assignment_id(
-                agent_name=agent_name or 'unknown-agent',
-                assignment_id=normalize_text(data.get('assignment_id'))
-                or normalize_text(assignment_payload.get('id')),
-                swarm_name=swarm_name,
-            )
-            return merge_extra_fields(
-                cast(
-                    'EventPayload',
-                    build_agent_assignment_payload(
-                        agent_name=agent_name or 'unknown-agent',
-                        status=normalize_text(data.get('status'))
-                        or normalize_text(assignment_payload.get('status'))
-                        or 'in_progress',
-                        assignment_id=canonical_assignment_id,
-                        swarm_name=swarm_name,
-                        is_subagent=data.get('is_subagent') is True
-                        or assignment_payload.get('is_subagent') is True,
-                        task=normalize_text(data.get('task'))
-                        or normalize_text(assignment_payload.get('task')),
-                        error=normalize_text(data.get('error'))
-                        or normalize_text(assignment_payload.get('error')),
-                        result=cast(
-                            'JsonValue',
-                            data.get('result', assignment_payload.get('result')),
-                        ),
-                        participant_key=participant_key,
-                        participant_name=participant_name,
-                        participant_role=participant_role,
-                    ),
-                ),
-                data,
-            )
+    def _normalize_interrupt_required(self, data: EventPayload) -> JsonObject:
+        fields = _PayloadFields(data, 'interrupt')
+        return build_interrupt_required_payload(
+            interrupt_id=fields.normalized_text('interrupt_id', 'id')
+            or build_fallback_id('interrupt'),
+            data_key=fields.normalized_text('data_key') or 'input',
+            prompt=fields.text('prompt') or 'Input required.',
+            tool_name=fields.normalized_text('tool_name'),
+            arg_name=fields.normalized_text('arg_name'),
+            checkpoint_id=fields.normalized_text('checkpoint_id'),
+            assignment_id=fields.normalized_text('assignment_id'),
+            interrupt_number=fields.integer('interrupt_number', 'number'),
+            total_interrupts=fields.integer('total_interrupts', 'total'),
+            input_type=fields.normalized_text('input_type'),
+            choices=fields.choices(),
+            timestamp=normalize_text(data.get('timestamp')),
+        )
 
-        if normalized_event_type == 'enrichment':
-            enrichment_payload = coerce_mapping(data.get('enrichment')) or {}
-            scope_id = self._assignment_scope_resolver.resolve_scope_id(
-                scope_id=normalize_text(data.get('scope_id')),
-                scope_name=normalize_text(data.get('scope_name')),
-                scope_type=normalize_text(data.get('scope_type')),
-            )
-            return merge_extra_fields(
-                cast(
-                    'EventPayload',
-                    build_enrichment_payload(
-                        phase=normalize_text(data.get('phase'))
-                        or normalize_text(enrichment_payload.get('phase'))
-                        or 'enrichment',
-                        message=normalize_text(data.get('message'))
-                        or normalize_text(enrichment_payload.get('message'))
-                        or 'Enrichment update',
-                        scope_id=scope_id,
-                        scope_name=normalize_text(data.get('scope_name')),
-                        scope_type=normalize_text(data.get('scope_type')),
-                        memory=cast(
-                            'JsonObject | None',
-                            coerce_mapping(data.get('memory'))
-                            or coerce_mapping(enrichment_payload.get('memory')),
-                        ),
-                        redaction=cast(
-                            'JsonObject | None',
-                            coerce_mapping(data.get('redaction'))
-                            or coerce_mapping(enrichment_payload.get('redaction')),
-                        ),
-                        participant_key=participant_key,
-                        participant_name=participant_name,
-                        participant_role=participant_role,
-                    ),
-                ),
-                data,
-            )
+    def _normalize_agent_assignment(self, data: EventPayload) -> JsonObject:
+        fields = _PayloadFields(data, 'assignment')
+        agent_name = fields.normalized_text('agent_name') or 'unknown-agent'
+        swarm_name = fields.normalized_text('swarm_name')
+        canonical_assignment_id = self._assignment_scope_resolver.resolve_agent_assignment_id(
+            agent_name=agent_name,
+            assignment_id=fields.normalized_text('assignment_id', 'id'),
+            swarm_name=swarm_name,
+        )
+        return build_agent_assignment_payload(
+            agent_name=agent_name,
+            status=fields.normalized_text('status') or 'in_progress',
+            assignment_id=canonical_assignment_id,
+            swarm_name=swarm_name,
+            is_subagent=data.get('is_subagent') is True or fields.nested.get('is_subagent') is True,
+            task=fields.normalized_text('task'),
+            error=fields.normalized_text('error'),
+            result=fields.value('result'),
+            **_participant_fields(data),
+        )
 
-        if normalized_event_type == 'final':
-            output_payload = coerce_mapping(data.get('output')) or {}
-            responses = data.get('responses')
-            response = coerce_text(data.get('response')) or coerce_text(
-                output_payload.get('response')
-            )
-            if response is None and isinstance(responses, list) and responses:
-                first_response = cast('list[object]', responses)[0]
-                if isinstance(first_response, str):
-                    response = first_response
-            return merge_extra_fields(
-                cast(
-                    'EventPayload',
-                    build_final_payload(
-                        response=response or '',
-                        result=cast('JsonValue', data.get('result', output_payload.get('result'))),
-                        token_usage=cast(
-                            'JsonObject | None',
-                            coerce_mapping(data.get('token_usage'))
-                            or coerce_mapping(output_payload.get('token_usage')),
-                        ),
-                    ),
-                ),
-                data,
-            )
+    def _normalize_enrichment(self, data: EventPayload) -> JsonObject:
+        fields = _PayloadFields(data, 'enrichment')
+        scope_name = normalize_text(data.get('scope_name'))
+        scope_type = normalize_text(data.get('scope_type'))
+        scope_id = self._assignment_scope_resolver.resolve_scope_id(
+            scope_id=normalize_text(data.get('scope_id')),
+            scope_name=scope_name,
+            scope_type=scope_type,
+        )
+        return build_enrichment_payload(
+            phase=fields.normalized_text('phase') or 'enrichment',
+            message=fields.normalized_text('message') or 'Enrichment update',
+            scope_id=scope_id,
+            scope_name=scope_name,
+            scope_type=scope_type,
+            memory=cast('JsonObject | None', fields.mapping('memory')),
+            redaction=cast('JsonObject | None', fields.mapping('redaction')),
+            **_participant_fields(data),
+        )
 
-        if normalized_event_type == 'error':
-            error_info_payload = coerce_mapping(data.get('error_info')) or {}
-            return merge_extra_fields(
-                cast(
-                    'EventPayload',
-                    build_error_payload(
-                        error=normalize_text(data.get('error'))
-                        or normalize_text(error_info_payload.get('message'))
-                        or 'Unknown error',
-                        details=cast(
-                            'JsonObject | None',
-                            coerce_mapping(data.get('details'))
-                            or coerce_mapping(error_info_payload.get('details')),
-                        ),
-                    ),
-                ),
-                data,
-            )
+    def _normalize_final(self, data: EventPayload) -> JsonObject:
+        fields = _PayloadFields(data, 'output')
+        response = fields.text('response')
+        responses = data.get('responses')
+        if response is None and isinstance(responses, list) and responses:
+            response = coerce_text(cast('list[object]', responses)[0])
+        return build_final_payload(
+            response=response or '',
+            result=fields.value('result'),
+            token_usage=cast('JsonObject | None', fields.mapping('token_usage')),
+        )
 
-        return data
+    def _normalize_error(self, data: EventPayload) -> JsonObject:
+        fields = _PayloadFields(data, 'error_info')
+        return build_error_payload(
+            error=fields.normalized_text('error', 'message') or 'Unknown error',
+            details=cast('JsonObject | None', fields.mapping('details')),
+        )
+
+    _NORMALIZERS: ClassVar[
+        dict[str, Callable[[BridgePayloadNormalizer, EventPayload], JsonObject]]
+    ] = {
+        'agent_assignment': _normalize_agent_assignment,
+        'assistant_chunk': _normalize_assistant_chunk,
+        'enrichment': _normalize_enrichment,
+        'error': _normalize_error,
+        'final': _normalize_final,
+        'interrupt_required': _normalize_interrupt_required,
+        'status_message': _normalize_status_message,
+        'system_tool_chunk': _normalize_system_tool_chunk,
+        'system_tool_complete': _normalize_system_tool_complete,
+        'system_tool_start': _normalize_system_tool_start,
+        'tool_event': _normalize_tool_event,
+    }

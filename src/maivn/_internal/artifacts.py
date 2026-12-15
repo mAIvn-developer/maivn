@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import os
@@ -21,6 +20,7 @@ from maivn_contracts.artifacts import (
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StrictStr
 
 from maivn._internal.api.async_stream import run_blocking
+from maivn._internal.concurrency import run_owned_worker
 from maivn._internal.wire import (
     ARTIFACT_DOWNLOAD_PATH,
     ARTIFACT_PATH,
@@ -264,7 +264,7 @@ class ArtifactsClient:
     ) -> ArtifactDownload:
         """Verify and atomically save an attachment without blocking the event loop."""
         download = await self.adownload(artifact_id, revision=revision)
-        await asyncio.to_thread(_atomic_write, path, download.content)
+        await run_owned_worker(_atomic_write, path, download.content)
         return download
 
     def preview(self, artifact_id: str, *, revision: int) -> ArtifactPreview:
@@ -297,7 +297,7 @@ class ArtifactsClient:
     ) -> ArtifactPreview:
         """Verify and atomically write a preview without blocking the event loop."""
         preview = await self.apreview(artifact_id, revision=revision)
-        await asyncio.to_thread(_atomic_write, path, preview.content)
+        await run_owned_worker(_atomic_write, path, preview.content)
         return preview
 
 

@@ -160,8 +160,8 @@ def test_every_public_async_method_of_a_requesting_class_is_driven() -> None:
         f'{key}.{method}' for key, cls in owners.items() for method in _public_async_methods(cls)
     }
 
-    # Resolve listed methods directly: on Python 3.10 `asyncio.wait_for` runs its awaitable in a
-    # new task, so a class can be missing from `callers` there while its methods still exist.
+    # A wait can run in another task. Resolve methods directly even when their class
+    # is missing from the recorded callers.
     gone = {
         key
         for key in NO_REQUEST_METHODS

@@ -1418,6 +1418,56 @@ def test_effect_status_timeout_is_typed_and_value_free() -> None:
     assert caught.value.__context__ is None
 
 
+def test_effect_status_budget_cancels_an_inflight_poll() -> None:
+    """An unresponsive status call cannot extend the admitted polling budget."""
+    work = _delete_work()
+    accepted = VaultEffectAccepted(
+        server_intent_id=_SERVER_INTENT_ID,
+        operation_id=_OPERATION_ID,
+        operation='delete',
+        state='queued',
+    )
+    status = PrivateWorkIntentStatus(
+        intent_id=_SERVER_INTENT_ID,
+        operation='delete',
+        correlation_id=work.intent_id,
+        idempotency_key=work.idempotency_key,
+        expires_at=work.expires_at,
+        state='executing_in_vault',
+    )
+    client = Client(api_key='sdk-project-key', base_url=_VAULT_ORIGIN, timeout_seconds=0.5)
+
+    async def scenario() -> None:
+        started = False
+        cancelled = False
+
+        async def data_post(path: str, _payload: dict[str, Any]) -> dict[str, Any]:
+            nonlocal started, cancelled
+            if path.endswith('/bind-status'):
+                return status.model_dump(mode='json')
+            started = True
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled = True
+            return status.model_dump(mode='json')
+
+        client.private_artifacts._data_post = data_post  # noqa: SLF001  # type: ignore[method-assign]
+        with pytest.raises(PrivateArtifactTimeoutError) as caught:
+            await asyncio.wait_for(
+                client.private_artifacts._bind_and_poll(  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+                    work, accepted
+                ),
+                timeout=2,
+            )
+        assert started
+        assert cancelled
+        assert caught.value.__context__ is None
+        assert caught.value.__cause__ is None
+
+    asyncio.run(scenario())
+
+
 def test_status_refuses_a_cross_paired_server_intent_without_calling_vault() -> None:
     """The authenticated status result must repeat the exact requested server handle."""
     requested = _SERVER_INTENT_ID

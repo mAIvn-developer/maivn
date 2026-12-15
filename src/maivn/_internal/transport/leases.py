@@ -14,8 +14,7 @@ from maivn._internal.tls import tls_context
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    from typing_extensions import Self
+    from typing import Self
 
 
 class _PoolState:
@@ -58,7 +57,7 @@ class _PoolState:
         while not cleanup.done():
             try:
                 await asyncio.shield(cleanup)
-            except asyncio.CancelledError:  # noqa: PERF203 - cancellation must await pool cleanup.
+            except asyncio.CancelledError:
                 cancelled = True
         cleanup.result()
         if cancelled:

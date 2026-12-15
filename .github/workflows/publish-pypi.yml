@@ -46,9 +46,9 @@ jobs:
       - name: Validate distributions
         run: uvx twine check dist/*
 
-      - name: Clean wheel consumer smoke (Python 3.10 and 3.12)
+      - name: Clean wheel consumer smoke (Python 3.11 and 3.12)
         run: |
-          for version in 3.10 3.12; do
+          for version in 3.11 3.12; do
             uv venv ".consumer-$version" --python "$version"
             uv pip install --python ".consumer-$version/bin/python" dist/*.whl
             ".consumer-$version/bin/python" scripts/consumer_smoke.py
@@ -56,4 +56,4 @@ jobs:
           done
 
       - name: Publish to PyPI
-        uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

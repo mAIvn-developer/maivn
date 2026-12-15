@@ -6,7 +6,7 @@ import hashlib
 import hmac
 import os
 import stat
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from io import BytesIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NoReturn
@@ -216,9 +216,9 @@ async def _complete_upload(  # noqa: PLR0913 - exact upload authority and bounde
         # Exact already-queued/committed work returns durable acceptance. Do not
         # allocate or send either private part again; authenticated status settles it.
         return started
-    if rfc3339(started.expires_at) <= datetime.now(timezone.utc) or rfc3339(
-        started.expires_at
-    ) > rfc3339(work.expires_at):
+    if rfc3339(started.expires_at) <= datetime.now(UTC) or rfc3339(started.expires_at) > rfc3339(
+        work.expires_at
+    ):
         raise PrivateArtifactError
     origin = trusted_origin(client._vault_origin)  # noqa: SLF001 # pyright: ignore[reportPrivateUsage]
     base = f'{origin}/v1/vault/artifacts/ingestions/{started.upload_id}'

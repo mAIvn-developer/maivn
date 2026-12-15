@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import sys
 from http import HTTPStatus
+from types import ModuleType
 from typing import TYPE_CHECKING
 
 import httpx
@@ -122,6 +123,22 @@ def test_serve_loads_the_only_agent_in_a_module_file(
     loaded = cli._load_agent(str(path))  # noqa: SLF001 # pyright: ignore[reportPrivateUsage] - unit under test
 
     assert loaded.name == 'triage'
+
+
+def test_failed_file_import_restores_previous_import_state(
+    agent_module: Callable[[str, str], Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed load leaves the installed module and search path as they were."""
+    path = agent_module('serve_failed_import', "raise ImportError('generated failure')")
+    previous = ModuleType(path.stem)
+    monkeypatch.setitem(sys.modules, path.stem, previous)
+    import_path = list(sys.path)
+
+    with pytest.raises(ImportError, match='generated failure'):
+        _ = cli._load_agent_module(str(path))  # noqa: SLF001 # pyright: ignore[reportPrivateUsage]
+
+    assert sys.modules[path.stem] is previous
+    assert sys.path == import_path
 
 
 def test_serve_loads_a_named_agent_from_a_module_file(

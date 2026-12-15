@@ -14,12 +14,13 @@ if TYPE_CHECKING:
 _IDENTIFIER = re.compile(r'[A-Za-z_][A-Za-z0-9_]{0,62}')
 _NAME = re.compile(r'[a-z][a-z0-9_]{0,39}')
 _RECEIVER = re.compile(
-    r'(?P<origin>https://[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::\d{1,5})?)'
+    r'(?P<origin>https://[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+(?::(?P<port>[0-9]{1,5}))?)'
     r'/v1/connections/(?P<connection>[A-Za-z0-9][A-Za-z0-9._:-]{0,199})/events'
 )
 _MIN_SECRET_BYTES = 32
 _MAX_COLUMNS = 64
 _TABLE_PARTS = 2
+_MAX_TCP_PORT = 65_535
 
 
 class PostgresConnection(Protocol):
@@ -64,7 +65,11 @@ class PostgresSenderPlan:
         if not isinstance(secret, str):  # pyright: ignore[reportUnnecessaryIsInstance]
             message = 'The connection signing secret must be a string.'
             raise TypeError(message)
-        if len(secret.encode('utf-8')) < _MIN_SECRET_BYTES:
+        try:
+            secret_bytes = len(secret.encode('utf-8'))
+        except UnicodeEncodeError:
+            secret_bytes = 0
+        if secret_bytes < _MIN_SECRET_BYTES:
             message = 'The connection signing secret must contain at least 32 UTF-8 bytes.'
             raise ValueError(message)
         async with connection.transaction():
@@ -95,7 +100,9 @@ def postgres_sender_plan(
         message = 'columns must be 1 to 64 unique, explicit simple identifiers.'
         raise ValueError(message)
     receiver = _RECEIVER.fullmatch(receiver_url)
-    if receiver is None:
+    if receiver is None or (
+        (port := receiver['port']) is not None and not 1 <= int(port) <= _MAX_TCP_PORT
+    ):
         message = 'receiver_url must be one canonical HTTPS connection receiver URL.'
         raise ValueError(message)
     if _NAME.fullmatch(name) is None:
@@ -113,9 +120,11 @@ def postgres_sender_plan(
         '__SENDER_ROLE__': name + '_db_sender',
         '__PRIVATE_SCHEMA__': name + '_sender_private',
     }
-    prepare = files('maivn').joinpath('_postgres_sender.sql').read_text(encoding='utf-8')
-    for placeholder, value in replacements.items():
-        prepare = prepare.replace(placeholder, value)
+    template = files('maivn').joinpath('_postgres_sender.sql').read_text(encoding='utf-8')
+    placeholders = '|'.join(re.escape(placeholder) for placeholder in replacements)
+    # Insert identifiers and connection fields exactly once, even when a
+    # caller-supplied value spells one of the template's markers.
+    prepare = re.sub(placeholders, lambda slot: replacements[slot[0]], template)
     private = replacements['__PRIVATE_SCHEMA__']
     source = f'"{schema}"."{relation}"'
     bind = (

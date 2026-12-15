@@ -51,7 +51,6 @@ from maivn._internal.client_stream import (
 from maivn._internal.client_stream import (
     telemetry_client_events as _telemetry_client_events,
 )
-from maivn._internal.compat.invocation import response_from_stream_events
 from maivn._internal.compat.privacy import (
     CoverRegion,
     DocumentAdjustmentRequest,
@@ -91,12 +90,17 @@ from maivn._internal.removed_settings import REMOVED_CLIENT_SETTINGS, refuse_rem
 from maivn._internal.reporting.stream_events import StreamEventProjector
 from maivn._internal.resources import ResourcesClient
 from maivn._internal.skills import SkillsClient
+from maivn._internal.stream_response import (
+    is_root_terminal,
+    response_from_async_events,
+    response_with_thread_id,
+)
 from maivn._internal.thread import BoundThread
 from maivn._internal.tool_runtime import LocalToolRuntime
 from maivn._internal.tracing import sdk_operation
 from maivn._internal.transport.http import HttpJsonClient, close_stream_response
 from maivn._internal.transport.leases import LoopLocalTransport
-from maivn._internal.transport.sse_client import iter_sse_events
+from maivn._internal.transport.sse_client import iter_sse_response
 from maivn._internal.wire import (
     INVOKE_PATH,
     SESSION_CANCEL_PATH,
@@ -134,6 +138,9 @@ if TYPE_CHECKING:
     )
     from pathlib import Path
 
+    from maivn_contracts.messages import Message
+
+    from maivn._internal.inspection import LocalInspectionInvoke
     from maivn._internal.models import ToolMetadata
 
 
@@ -598,7 +605,7 @@ class Client:
                 logger.debug('Stream close cancellation raced with invocation completion')
             else:
                 logger.warning('Stream close cancellation failed: http_status=%d', exc.status_code)
-        except (httpx.HTTPError, asyncio.TimeoutError, asyncio.CancelledError, ValueError) as exc:
+        except (TimeoutError, httpx.HTTPError, asyncio.CancelledError, ValueError) as exc:
             logger.warning('Stream close cancellation failed: failure_type=%s', type(exc).__name__)
 
     def thread(
@@ -718,9 +725,8 @@ class Client:
         # persisting the delta stream unless the caller explicitly asked for it.
         if resolved_options.stream_deltas is None and not resolved_options.stream_response:
             resolved_options = resolved_options.model_copy(update={'stream_deltas': False})
-        events = [
-            event
-            async for event in self.astream(
+        response = await response_from_async_events(
+            self.astream(
                 messages,
                 options=resolved_options,
                 tools=tools,
@@ -728,9 +734,8 @@ class Client:
                 force_final_tool=force_final_tool,
                 swarm_members=swarm_members,
             )
-        ]
-        response = response_from_stream_events(events)
-        return _response_with_thread_id(response, resolved_options.thread_id)
+        )
+        return response_with_thread_id(response, resolved_options.thread_id)
 
     def stream(  # noqa: PLR0913 - the invoke surface mirrors the wire contract.
         self,
@@ -765,11 +770,15 @@ class Client:
         swarm_members: Sequence[object] = (),
         cancel_on_close: bool = False,
     ) -> AsyncGenerator[StreamEvent, None]:
-        """Stream a new invoke; optionally cancel its root when closed before a terminal event.
+        """Stream a new invoke and optionally cancel its root on early close.
 
         By default closing only disconnects SSE, retaining the invocation for replay.
         ``cancel_on_close`` is local policy and is never sent in the invoke payload.
         An interrupt awaiting input remains nonterminal and is cancelled on opt-in close.
+
+        Drain events promptly. If local delivery exceeds 4,096 queued events or an
+        estimated 8 MiB, the admitted events precede a ``MaivnSDKError`` with code
+        ``stream_buffer_capacity_exceeded``.
         """
         resolved_options = self._options(options)
         messages = to_contract_messages(messages)
@@ -801,62 +810,18 @@ class Client:
         terminal = False
         events: AsyncIterator[StreamEvent] | None = None
         try:
-            # Report acceptance before consuming SSE so cancelled/failed runs remain traceable.
-            _report_invoke_accepted(accepted.session_id)
-            # Delegate agents' and swarm members' tools execute here too: the server runs
-            # them as nested sessions, but their tool calls broker back over this stream.
-            all_tools = invocation_tools(tools, swarm_members)
-            # Local resolution only. This map is built AFTER the invoke was sent, so the
-            # caller's named known-PII values never change what the server was told about
-            # `private_data` - they only let this process recognise its own values coming
-            # back under the server's `user_<name>` key.
-            resolution_data = _local_resolution_data(messages, private_data)
-            tool_runtime = LocalToolRuntime(
-                all_tools,
-                private_data=resolution_data,
-                canonical_interrupts=True,
-                thread_id=resolved_options.thread_id,
-                inspection_context=(
-                    inspection_context.accepted(accepted.session_id)
-                    if inspection_context is not None
-                    else None
-                ),
-            )
-            tool_http = self._http(timeout_seconds=resolved_options.timeout)
-            # Network ingestion and local tool execution must not inherit latency from a
-            # caller's reporter or UI rendering. An unbounded in-process queue preserves
-            # event order while the producer keeps the server's dependency graph moving.
-            events = _hydrated_client_events(
-                _telemetry_client_events(
-                    _resolve_canonical_tool_interrupts(
-                        _stream_with_local_tools(
-                            events=self._stream_session_unobserved(
-                                accepted.session_id,
-                                options=resolved_options,
-                            ),
-                            tool_runtime=tool_runtime,
-                            tool_http=tool_http,
-                            session_id=accepted.session_id,
-                            private_publisher=self.private_artifacts,
-                            image_refs=tuple(
-                                ref
-                                for message in to_contract_messages(messages)
-                                for ref in (message.artifact_refs or ())
-                            ),
-                        ),
-                        client=self,
-                        tools=all_tools,
-                        options=resolved_options,
-                        tool_runtime=tool_runtime,
-                    ),
-                ),
-                private_data=resolution_data if self._restore_private_values else None,
-                session_id=accepted.session_id,
+            events = self._accepted_stream(
+                accepted.session_id,
+                messages,
+                options=resolved_options,
+                tools=tools,
+                swarm_members=swarm_members,
+                private_data=private_data,
+                inspection_context=inspection_context,
             )
             async for event in events:
                 if (
-                    event.event_type in {'final', 'error'}
-                    and not event.data.get('parent_session_id')
+                    is_root_terminal(event)
                     and event.data.get('session_id', accepted.session_id) == accepted.session_id
                 ):
                     terminal = True
@@ -868,6 +833,51 @@ class Client:
             finally:
                 if events is not None:
                     await close_async_iterator(events)
+
+    def _accepted_stream(  # noqa: PLR0913 - shared local state for both invoke paths.
+        self,
+        session_id: str,
+        messages: list[Message],
+        *,
+        options: RunOptions,
+        tools: Sequence[ToolMetadata],
+        swarm_members: Sequence[object],
+        private_data: Mapping[object, object] | None,
+        inspection_context: LocalInspectionInvoke | None,
+    ) -> AsyncIterator[StreamEvent]:
+        """Attach the same local tools, approvals, diagnostics and privacy policy after dispatch."""
+        _report_invoke_accepted(session_id)
+        all_tools = invocation_tools(tools, swarm_members)
+        # Known private values are for local resolution only. Construct this
+        # map after dispatch so it never changes the server's input.
+        resolution_data = _local_resolution_data(messages, private_data)
+        runtime = LocalToolRuntime(
+            all_tools,
+            private_data=resolution_data,
+            canonical_interrupts=True,
+            thread_id=options.thread_id,
+            inspection_context=(
+                inspection_context.accepted(session_id) if inspection_context is not None else None
+            ),
+        )
+        # Tool execution continues independently while the caller drains the
+        # bounded FIFO. Capacity errors are surfaced after the admitted events.
+        events = _stream_with_local_tools(
+            events=self._stream_session_unobserved(session_id, options=options),
+            tool_runtime=runtime,
+            tool_http=self._http(timeout_seconds=options.timeout),
+            session_id=session_id,
+            private_publisher=self.private_artifacts,
+            image_refs=tuple(ref for item in messages for ref in (item.artifact_refs or ())),
+        )
+        resolved = _resolve_canonical_tool_interrupts(
+            events, client=self, tools=all_tools, options=options, tool_runtime=runtime
+        )
+        return _hydrated_client_events(
+            _telemetry_client_events(resolved),
+            private_data=resolution_data if self._restore_private_values else None,
+            session_id=session_id,
+        )
 
     async def stream_session(
         self,
@@ -1194,47 +1204,14 @@ class Client:
             force_final_tool=force_final_tool,
             swarm_members=swarm_members,
         )
-        _report_invoke_accepted(accepted.session_id)
-        all_tools = invocation_tools(tools, swarm_members)
-        resolution_data = _local_resolution_data(message, private_data)
-        tool_runtime = LocalToolRuntime(
-            all_tools,
-            private_data=resolution_data,
-            canonical_interrupts=True,
-            thread_id=resolved_options.thread_id,
-            inspection_context=(
-                inspection_context.accepted(accepted.session_id)
-                if inspection_context is not None
-                else None
-            ),
-        )
-        tool_http = self._http(timeout_seconds=resolved_options.timeout)
-        events = _hydrated_client_events(
-            _telemetry_client_events(
-                _resolve_canonical_tool_interrupts(
-                    _stream_with_local_tools(
-                        events=self._stream_session_unobserved(
-                            accepted.session_id,
-                            options=resolved_options,
-                        ),
-                        tool_runtime=tool_runtime,
-                        tool_http=tool_http,
-                        session_id=accepted.session_id,
-                        private_publisher=self.private_artifacts,
-                        image_refs=tuple(
-                            ref
-                            for item in to_contract_messages(message)
-                            for ref in (item.artifact_refs or ())
-                        ),
-                    ),
-                    client=self,
-                    tools=all_tools,
-                    options=resolved_options,
-                    tool_runtime=tool_runtime,
-                ),
-            ),
-            private_data=resolution_data if self._restore_private_values else None,
-            session_id=accepted.session_id,
+        events = self._accepted_stream(
+            accepted.session_id,
+            message,
+            options=resolved_options,
+            tools=tools,
+            swarm_members=swarm_members,
+            private_data=private_data,
+            inspection_context=inspection_context,
         )
         try:
             async for event in events:
@@ -1420,7 +1397,7 @@ class Client:
         response = await self._http(timeout_seconds=options.timeout).stream(path, params=params)
         projector = StreamEventProjector()
         try:
-            async for event in iter_sse_events(response.aiter_lines()):
+            async for event in iter_sse_response(response):
                 kept = await self._keep_caller_held_private_data(event, thread_id=options.thread_id)
                 yield projector.project(kept)
         finally:
@@ -1648,12 +1625,6 @@ def _merge_swarm_roster(
         'Prepared swarm roster for transport: %s',
         roster_log,
     )
-
-
-def _response_with_thread_id(response: InvokeResponse, thread_id: str | None) -> InvokeResponse:
-    if response.thread_id is not None or thread_id is None:
-        return response
-    return response.model_copy(update={'thread_id': thread_id})
 
 
 __all__ = [

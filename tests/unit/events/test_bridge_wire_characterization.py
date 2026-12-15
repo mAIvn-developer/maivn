@@ -87,7 +87,7 @@ def test_safe_json_dumps_encodes_rich_python_values() -> None:
     Anything else becomes its type name, never its ``str()`` (U05-D22).
     """
     payload: dict[str, object] = {
-        'dt': datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.timezone.utc),
+        'dt': datetime.datetime(2026, 1, 2, 3, 4, 5, tzinfo=datetime.UTC),
         'date': datetime.date(2026, 1, 2),
         'decimal': decimal.Decimal('1.10'),
         'set': {64, 1, 33},
@@ -172,6 +172,56 @@ def test_unencodable_live_event_still_reaches_the_client_as_an_envelope() -> Non
     assert envelope['type'] == 'custom'
     assert envelope['timestamp'] == event.timestamp
     assert cast('dict[str, object]', envelope['data'])['serialization_error'] is True
+
+
+def test_nested_nonfinite_numbers_are_null_without_changing_the_payload() -> None:
+    """Every nested float must be readable by a strict JSON consumer."""
+    row = [math.nan, math.inf, -math.inf, 3.5]
+    wire = safe_json_dumps({'rows': (row, row), 'note': 'NaN + Infinity ☀'})
+    expected = [None, None, None, 3.5]
+    assert json.loads(wire) == {'rows': [expected, expected], 'note': 'NaN + Infinity ☀'}
+    assert 'NaN + Infinity ☀' in wire
+    assert math.isnan(row[0])
+    assert row[1:] == [math.inf, -math.inf, 3.5]
+
+
+def test_nonfinite_values_from_model_dumps_follow_the_wire_contract() -> None:
+    """Returning a model from a tool cannot introduce a bare Infinity token."""
+
+    class Measurement(BaseModel):
+        readings: tuple[float, float]
+
+    value = Measurement(readings=(math.inf, 1.25))
+    assert safe_json_dumps({'value': value}) == '{"value":{"readings":[null,1.25]}}'
+
+
+def test_stream_preserves_signed_and_unsigned_integer_limits() -> None:
+    """The full wire integer range stays exact even inside lists."""
+    values = [-(2**63), 2**64 - 1, False, True, None]
+    assert json.loads(safe_json_dumps({'values': values})) == {'values': values}
+
+
+@pytest.mark.parametrize('value', [-(2**63) - 1, 2**64, {1: 'first', '1': 'second'}, 'bad\ud800'])
+def test_unsafe_wire_values_do_not_change_event_identity(value: object) -> None:
+    """Reject ambiguous object keys, oversized numbers and invalid text."""
+    frame = build_safe_event_payload(
+        {'items': [value]}, event_id='e-2', event_type='custom', timestamp='now'
+    )
+    envelope = json.loads(frame)
+    assert envelope['id'] == 'e-2'
+    assert envelope['type'] == 'custom'
+    assert envelope['data']['serialization_error'] is True
+    assert envelope['data']['error_class'] == 'TypeError'
+    assert 'items' not in envelope
+
+
+def test_circular_values_do_not_break_the_next_frame() -> None:
+    """A cyclic payload gets the usual envelope and cannot poison subsequent frames."""
+    cycle: list[object] = []
+    cycle.append(cycle)
+    assert json.loads(safe_json_dumps({'cycle': cycle}))['event'] == 'error'
+    cycle.clear()
+    assert safe_json_dumps({'cycle': cycle}) == '{"cycle":[]}'
 
 
 # MARK: Schema Guardrail

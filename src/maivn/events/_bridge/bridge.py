@@ -606,7 +606,7 @@ class EventBridge:
         while not self._queue.empty():
             try:
                 _ = self._queue.get_nowait()
-            except asyncio.QueueEmpty:  # noqa: PERF203 - drain-until-empty
+            except asyncio.QueueEmpty:
                 break
 
     async def generate_sse(
@@ -636,7 +636,10 @@ class EventBridge:
         finally:
             await stream.aclose()
 
-    async def wait_for_subscriber(self, timeout: float | None = None) -> bool:
+    async def wait_for_subscriber(
+        self,
+        timeout: float | None = None,  # noqa: ASYNC109 - public API returns False on timeout
+    ) -> bool:
         """Return when at least one SSE subscriber starts consuming this bridge.
 
         Studio creates sessions with a POST request and can only open the
@@ -649,7 +652,7 @@ class EventBridge:
         try:
             connected_wait: Awaitable[bool] = self._subscriber_connected.wait()
             _ = await asyncio.wait_for(connected_wait, timeout=timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return False
         return True
 

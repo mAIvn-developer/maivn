@@ -13,6 +13,7 @@ import json
 import os
 import re
 import sys
+import tomllib
 import urllib.error
 import urllib.request
 from collections.abc import Mapping
@@ -20,7 +21,6 @@ from http import HTTPStatus
 from pathlib import Path
 from typing import cast
 
-import tomllib
 from packaging.version import InvalidVersion, Version
 
 VERSION_RE = re.compile(r"""__version__\s*=\s*['"]([^'"]+)['"]""")

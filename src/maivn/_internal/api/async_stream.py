@@ -13,10 +13,10 @@ from contextlib import contextmanager
 from contextvars import ContextVar, copy_context
 from queue import Full, Queue
 from threading import Event, Lock, Thread
-from typing import TYPE_CHECKING, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Generic, TypeAlias, TypeVar
 
 from maivn._internal.errors import AsyncContextError
-from maivn._internal.models import StreamEvent
+from maivn._internal.models import StreamEvent  # noqa: TC001 - existing runtime type-hint lookup.
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Coroutine, Generator
@@ -26,7 +26,8 @@ class _StreamEnd:
     """Sentinel queued after the async iterator drains."""
 
 
-StreamQueueItem: TypeAlias = StreamEvent | BaseException | _StreamEnd
+T = TypeVar('T')
+_StreamQueueItem: TypeAlias = T | BaseException | _StreamEnd
 
 
 _STREAM_QUEUE_MAX_SIZE = 1
@@ -34,7 +35,6 @@ _WORKER_QUEUE_WAIT_SECONDS = 0.01
 _WORKER_JOIN_TIMEOUT_SECONDS = 1.0
 
 
-T = TypeVar('T')
 _tool_loop: ContextVar[asyncio.AbstractEventLoop | None] = ContextVar(
     'maivn_sync_tool_loop', default=None
 )
@@ -62,12 +62,20 @@ def run_blocking(factory: Callable[[], Coroutine[object, object, T]]) -> T:
     return asyncio.run(factory())
 
 
-class _StreamBridge:
+class _StreamBridge(Generic[T]):
     """Coordinate a cancellable async producer with a synchronous consumer."""
 
-    def __init__(self, stream_factory: Callable[[], AsyncIterator[StreamEvent]]) -> None:
+    def __init__(
+        self,
+        stream_factory: Callable[[], AsyncIterator[T]],
+        *,
+        worker_name: str,
+        join_timeout: float,
+    ) -> None:
         self._stream_factory = stream_factory
-        self._queue: Queue[StreamQueueItem] = Queue(maxsize=_STREAM_QUEUE_MAX_SIZE)
+        self._worker_name = worker_name
+        self._join_timeout = join_timeout
+        self._queue: Queue[_StreamQueueItem[T]] = Queue(maxsize=_STREAM_QUEUE_MAX_SIZE)
         self._sentinel = _StreamEnd()
         self._close_requested = Event()
         self._control_lock = Lock()
@@ -81,12 +89,12 @@ class _StreamBridge:
         caller_context = copy_context()
         self._worker = Thread(
             target=lambda: caller_context.run(self._run),
-            name='maivn-sdk-stream',
+            name=self._worker_name,
             daemon=True,
         )
         self._worker.start()
 
-    def get(self) -> StreamQueueItem:
+    def get(self) -> _StreamQueueItem[T]:
         """Wait for one producer item."""
         item = self._queue.get()
         self._notify_space_available()
@@ -97,9 +105,9 @@ class _StreamBridge:
         self._cancel_drain()
         worker = self._worker
         if worker is not None:
-            worker.join(timeout=_WORKER_JOIN_TIMEOUT_SECONDS)
+            worker.join(timeout=self._join_timeout)
 
-    def _enqueue_from_worker(self, item: StreamQueueItem) -> None:
+    def _enqueue_from_worker(self, item: _StreamQueueItem[T]) -> None:
         while not self._close_requested.is_set():
             try:
                 self._queue.put(item, timeout=_WORKER_QUEUE_WAIT_SECONDS)
@@ -128,7 +136,7 @@ class _StreamBridge:
             except RuntimeError:
                 return
 
-    async def _enqueue_from_async(self, item: StreamQueueItem) -> bool:
+    async def _enqueue_from_async(self, item: _StreamQueueItem[T]) -> bool:
         while not self._close_requested.is_set():
             if not self._queue.full():
                 self._queue.put_nowait(item)
@@ -163,20 +171,14 @@ class _StreamBridge:
         except BaseException as exc:  # noqa: BLE001 - errors cross the thread boundary.
             await self._enqueue_from_async(exc)
         finally:
-            try:
-                close = getattr(source, 'aclose', None)
-                if callable(close):
-                    closing = close()
-                    if inspect.isawaitable(closing):
-                        await closing
-            finally:
-                await self._enqueue_from_async(self._sentinel)
+            await _close_source(source)
 
     def _run(self) -> None:
         try:
             run_blocking(self._drain)
         except BaseException as exc:  # noqa: BLE001 - cancellation crosses the thread boundary.
             self._enqueue_from_worker(exc)
+        finally:
             self._enqueue_from_worker(self._sentinel)
 
 
@@ -192,7 +194,21 @@ def stream_async_iterator(
     time can outlive the limit in the daemon worker.
     """
     _raise_if_loop_is_running()
-    bridge = _StreamBridge(stream_factory)
+    yield from stream_async_items(
+        stream_factory,
+        worker_name='maivn-sdk-stream',
+        join_timeout=_WORKER_JOIN_TIMEOUT_SECONDS,
+    )
+
+
+def stream_async_items(
+    stream_factory: Callable[[], AsyncIterator[T]],
+    *,
+    worker_name: str,
+    join_timeout: float,
+) -> Generator[T, None, None]:
+    """Bridge a typed async stream on a cancellable worker thread."""
+    bridge = _StreamBridge(stream_factory, worker_name=worker_name, join_timeout=join_timeout)
     bridge.start()
     try:
         while True:
@@ -208,6 +224,10 @@ def stream_async_iterator(
 
 async def close_async_iterator(source: AsyncIterator[StreamEvent]) -> None:
     """Close an owned async source when it exposes aclose, awaiting its cleanup."""
+    await _close_source(source)
+
+
+async def _close_source(source: AsyncIterator[object]) -> None:
     close = getattr(source, 'aclose', None)
     if callable(close):
         closing = close()

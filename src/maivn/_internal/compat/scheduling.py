@@ -11,7 +11,8 @@ from collections import deque
 from collections.abc import AsyncIterable, Awaitable, Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
+from time import monotonic
 from typing import Literal, Protocol, TypeAlias, cast
 from zoneinfo import ZoneInfo
 
@@ -109,12 +110,12 @@ class IntervalSchedule(Schedule):
 
     def next_after(self, after: datetime) -> datetime | None:
         """Return the next fixed interval after ``after``."""
-        resolved = _with_timezone(after, self.tz)
-        if resolved < self.start:
+        resolved = _as_utc(after, self.tz)
+        start = self.start.astimezone(UTC)
+        if resolved < start:
             return self.start
-        elapsed = resolved - self.start
-        steps = int(elapsed.total_seconds() // self.interval.total_seconds()) + 1
-        return self.start + steps * self.interval
+        steps = (resolved - start) // self.interval + 1
+        return (start + steps * self.interval).astimezone(self.tz)
 
 
 class AtSchedule(Schedule):
@@ -127,8 +128,7 @@ class AtSchedule(Schedule):
 
     def next_after(self, after: datetime) -> datetime | None:
         """Return ``when`` if it is still in the future."""
-        resolved = _with_timezone(after, self.tz)
-        if resolved >= self.when:
+        if _as_utc(after, self.tz) >= self.when.astimezone(UTC):
             return None
         return self.when
 
@@ -352,24 +352,30 @@ class ScheduledJob:
     def start(self) -> ScheduledJob:
         """Start the background scheduler."""
         with self._state_lock:
-            if self._is_running or self._is_done:
+            if self._is_running or self._is_done or self._stop_event.is_set():
                 return self
-            self._stop_event.clear()
             self._is_running = True
         register_job(self)
-        self._worker = threading.Thread(
-            target=self._run_loop,
-            name=f'maivn-scheduled-job-{self.id}',
-            daemon=True,
-        )
-        self._worker.start()
+        with self._state_lock:
+            # Registration checks other jobs, so it runs outside this lock.
+            # A stop during registration wins and leaves no worker to join.
+            if self._stop_event.is_set():
+                return self
+            self._worker = threading.Thread(
+                target=self._run_loop,
+                name=f'maivn-scheduled-job-{self.id}',
+                daemon=True,
+            )
+            self._worker.start()
         return self
 
     def stop(self, *, drain: bool = True, timeout: float | None = None) -> None:
         """Stop the job."""
-        self._stop_event.set()
+        deadline = None if timeout is None else monotonic() + timeout
         with self._state_lock:
+            self._stop_event.set()
             self._is_running = False
+            worker = self._worker
         if not drain:
             self._cancel_queued_runs()
         with self._slot_available:
@@ -378,11 +384,10 @@ class ScheduledJob:
             # make both wait forever; the callback must first return.
             if threading.current_thread() in self._active_threads | self._execution_threads:
                 return
-        worker = self._worker
         if drain and worker is not None and worker is not threading.current_thread():
-            worker.join(timeout=timeout)
+            worker.join(timeout=_remaining(deadline))
         if drain:
-            self._wait_for_drain(timeout)
+            self._wait_for_drain(_remaining(deadline))
         with self._state_lock:
             self._is_done = True
 
@@ -396,7 +401,7 @@ class ScheduledJob:
 
     def trigger_now(self) -> RunRecord:
         """Run the scheduled callable immediately."""
-        return self._execute(datetime.now(timezone.utc), manual=True)
+        return self._execute(datetime.now(UTC), manual=True)
 
     def _execute(self, scheduled_at: datetime, *, manual: bool = False) -> RunRecord:
         record = self._new_record(scheduled_at, manual=manual)
@@ -417,32 +422,32 @@ class ScheduledJob:
     def _execute_record(self, record: RunRecord) -> None:
         manual = bool(record.metadata.get('manual'))
         if not manual and not self._prepare_misfire(record):
-            record.finished_at = datetime.now(timezone.utc)
+            record.finished_at = datetime.now(UTC)
             self._finish_record(record)
             return
         if not manual and not self._prepare_jitter(record):
-            record.finished_at = datetime.now(timezone.utc)
+            record.finished_at = datetime.now(UTC)
             self._finish_record(record)
             return
 
         if not self._claim_slot(record):
-            record.finished_at = datetime.now(timezone.utc)
+            record.finished_at = datetime.now(UTC)
             if record.status != 'cancelled':
                 self._finish_record(record)
             return
 
         try:
             record.status = 'running'
-            record.fired_at = datetime.now(timezone.utc)
+            record.fired_at = datetime.now(UTC)
             self._dispatch(self._on_fire, record)
             self._run_with_retry(record)
-            record.finished_at = datetime.now(timezone.utc)
+            record.finished_at = datetime.now(UTC)
             self._finish_record(record)
         finally:
             self._release_slot(record)
 
     def _prepare_misfire(self, record: RunRecord) -> bool:
-        drift = datetime.now(timezone.utc) - record.scheduled_at.astimezone(timezone.utc)
+        drift = datetime.now(UTC) - record.scheduled_at.astimezone(UTC)
         misfire_grace = timedelta(seconds=30)
         if drift <= misfire_grace:
             return True
@@ -468,7 +473,7 @@ class ScheduledJob:
             return False
         delay = max(
             0.0,
-            (fire_at.astimezone(timezone.utc) - datetime.now(timezone.utc)).total_seconds(),
+            (fire_at.astimezone(UTC) - datetime.now(UTC)).total_seconds(),
         )
         if not self._stop_event.wait(delay):
             return True
@@ -530,17 +535,20 @@ class ScheduledJob:
                 if self._max_runs_reached():
                     break
 
-                now = datetime.now(timezone.utc)
+                now = datetime.now(UTC)
                 next_at = self.schedule.next_after(now)
                 next_at = self._apply_start_window(next_at)
-                if next_at is None or (self.end_at is not None and next_at > self.end_at):
+                if next_at is None or (
+                    self.end_at is not None
+                    and _as_utc(next_at, self.schedule.tz) > _as_utc(self.end_at, self.schedule.tz)
+                ):
                     self._next_run_at = None
                     break
 
                 self._next_run_at = next_at
                 delay = max(
                     0.0,
-                    (next_at.astimezone(timezone.utc) - now).total_seconds(),
+                    (next_at.astimezone(UTC) - now).total_seconds(),
                 )
                 if self._stop_event.wait(min(delay, _MAX_EVENT_WAIT_SECONDS)):
                     break
@@ -558,8 +566,8 @@ class ScheduledJob:
     def _apply_start_window(self, next_at: datetime | None) -> datetime | None:
         if next_at is None or self.start_at is None:
             return next_at
-        start_at = _with_timezone(self.start_at, self.schedule.tz)
-        if next_at >= start_at:
+        start_at = _as_utc(self.start_at, self.schedule.tz)
+        if _as_utc(next_at, self.schedule.tz) >= start_at:
             return next_at
         return self.schedule.next_after(start_at - timedelta(microseconds=1))
 
@@ -730,7 +738,7 @@ class ScheduledJob:
             superseded = self._queued_records.popleft()
             superseded.status = 'cancelled'
             superseded.metadata['replaced_by'] = record.fire_id
-            superseded.finished_at = datetime.now(timezone.utc)
+            superseded.finished_at = datetime.now(UTC)
             self._finish_record(superseded)
         self._slot_available.notify_all()
 
@@ -749,23 +757,18 @@ class ScheduledJob:
             while self._queued_records:
                 record = self._queued_records.popleft()
                 record.status = 'cancelled'
-                record.finished_at = datetime.now(timezone.utc)
+                record.finished_at = datetime.now(UTC)
                 cancelled.append(record)
             self._slot_available.notify_all()
         for record in cancelled:
             self._finish_record(record)
 
     def _wait_for_drain(self, timeout: float | None) -> None:
-        deadline = (
-            None if timeout is None else datetime.now(timezone.utc) + timedelta(seconds=timeout)
-        )
+        deadline = None if timeout is None else monotonic() + timeout
         with self._slot_available:
             while self._active_records or self._queued_records or self._execution_threads:
-                if deadline is None:
-                    self._slot_available.wait()
-                    continue
-                remaining = (deadline - datetime.now(timezone.utc)).total_seconds()
-                if remaining <= 0:
+                remaining = _remaining(deadline)
+                if remaining == 0:
                     return
                 self._slot_available.wait(remaining)
 
@@ -982,7 +985,7 @@ def _ignore_callback_task_error(task: asyncio.Future[None]) -> None:
 
 def _resolve_timezone(tz: str | timezone | None) -> tzinfo:
     if tz is None:
-        return timezone.utc
+        return UTC
     if isinstance(tz, timezone):
         return tz
     return ZoneInfo(tz)
@@ -992,6 +995,14 @@ def _with_timezone(value: datetime, tz: tzinfo) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=tz)
     return value.astimezone(tz)
+
+
+def _as_utc(value: datetime, tz: tzinfo) -> datetime:
+    return _with_timezone(value, tz).astimezone(UTC)
+
+
+def _remaining(deadline: float | None) -> float | None:
+    return None if deadline is None else max(0.0, deadline - monotonic())
 
 
 def _coerce_offset(value: timedelta | float) -> timedelta:

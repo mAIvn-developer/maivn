@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import Literal, TypeAlias
 
 from opentelemetry.sdk.trace import TracerProvider
@@ -19,7 +19,7 @@ from maivn.telemetry import (
 )
 from maivn.telemetry.opentelemetry import OpenTelemetryAdapter
 
-_START = datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc)
+_START = datetime(2026, 9, 1, 12, 0, tzinfo=UTC)
 _TOOL_DURATION_MS = 25
 _INPUT_TOKENS = 11
 _OUTPUT_TOKENS = 7

@@ -6,7 +6,7 @@ assertions are on exactly what an application's exporter would receive.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Literal, TypeAlias
 
 import pytest
@@ -28,7 +28,7 @@ from maivn.telemetry.opentelemetry import OpenTelemetryAdapter
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-_START = datetime(2026, 9, 1, 12, 0, tzinfo=timezone.utc)
+_START = datetime(2026, 9, 1, 12, 0, tzinfo=UTC)
 _START_NS = int(_START.timestamp()) * 1_000_000_000
 _MS = 1_000_000
 _EventKind: TypeAlias = Literal['run', 'tool', 'message', 'status', 'unknown']
@@ -304,7 +304,7 @@ def test_tool_status_words_alone_make_an_event_terminal() -> None:
 def test_events_without_timestamps_use_the_tracer_clock() -> None:
     """With no timestamp, start and end times come from the tracer, not the event."""
     adapter, exporter = _runtime()
-    before = datetime.now(timezone.utc)
+    before = datetime.now(UTC)
     adapter(_event('final', 'run', timestamp=None, duration_ms=1_000_000, status='completed'))
     (run,) = _spans(exporter)['maivn.run']
     assert run.start_time is not None

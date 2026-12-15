@@ -9,7 +9,7 @@ import json
 import math
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from http import HTTPStatus
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -26,8 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from threading import Event
     from types import TracebackType
-
-    from typing_extensions import Self
+    from typing import Self
 
 MAX_PENDING = 10_000
 _MAX_PATTERN = 1024
@@ -194,7 +193,7 @@ class LocalFileWatcher:
                 event_id=str(uuid4()),
                 watch_id=self._watch_id,
                 operation='modified' if previous else 'created',
-                observed_at=datetime.now(timezone.utc),
+                observed_at=datetime.now(UTC),
                 relative_path=path,
                 size_bytes=identity.size,
                 mtime_ns=str(identity.mtime_ns),

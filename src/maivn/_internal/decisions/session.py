@@ -19,8 +19,7 @@ from maivn._internal.api.async_stream import run_blocking
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
     from types import TracebackType
-
-    from typing_extensions import Self
+    from typing import Self
 
     from maivn._internal.client import Client
 

@@ -31,8 +31,7 @@ from tests.unit.decision_platform import API_KEY, BASE_URL, PLATFORM_MODEL, deci
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
-
-    from typing_extensions import Self
+    from typing import Self
 
 from maivn import Client
 

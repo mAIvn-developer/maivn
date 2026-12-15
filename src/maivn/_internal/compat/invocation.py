@@ -6,19 +6,20 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping
-from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Literal, TypeAlias, cast, get_type_hints
 
-from maivn_contracts.messages import Message
 from pydantic import BaseModel, ValidationError
 
 from maivn._internal.api.async_stream import close_async_iterator
-from maivn._internal.error_diagnostics import attach_error_diagnostics
-from maivn._internal.errors import DurableBoundaryRefusedError, MaivnSDKError
-from maivn._internal.event_message import message_from_event
-from maivn._internal.models import InvokeResponse, JsonObject, StreamEvent, ToolMetadata
-from maivn._internal.private_placeholders import project_private_restorations
+from maivn._internal.concurrency import ordered_map, threaded_map
+from maivn._internal.models import InvokeResponse, StreamEvent, ToolMetadata
 from maivn._internal.removed_settings import REMOVED_CALL_SETTINGS, refuse_removed_keywords
+from maivn._internal.stream_response import (
+    StreamResponse,
+    mapping_value,
+    raise_for_terminal_error,
+    response_from_async_events,
+)
 
 if TYPE_CHECKING:
     from maivn._internal.compat.options import (
@@ -33,9 +34,8 @@ if TYPE_CHECKING:
 
 EventPayloadSink: TypeAlias = Callable[[dict[str, object]], None]
 
-# The API's name for a run ended by the durable privacy boundary. Matched on
-# so the SDK can raise a TYPE for it; message text is not a classification surface.
-_DURABLE_BOUNDARY_REFUSED_CODE = 'durable_event_refused'
+# Keep the historical helper available to SDK diagnostic consumers.
+_raise_for_terminal_error = raise_for_terminal_error
 
 # Shared default bound for ``batch()`` and ``abatch()`` when ``max_concurrency``
 # is None: the ThreadPoolExecutor default, capped at the input count per call.
@@ -243,19 +243,13 @@ class EventInvocationBuilder:
 
     def invoke(self, *args: object, **kwargs: object) -> InvokeResponse:
         """Invoke by consuming the scope's stream and projecting the final event."""
-        events = list(self.stream(*args, **kwargs))
-        if not events:
-            message = 'events invocation produced no events'
-            raise ValueError(message)
-        return response_from_stream_events(events)
+        return response_from_stream_events(self.stream(*args, **kwargs))
 
     async def ainvoke(self, *args: object, **kwargs: object) -> InvokeResponse:
         """Asynchronously invoke by consuming the scope's async stream."""
-        events = [event async for event in self.astream(*args, **kwargs)]
-        if not events:
-            message = 'events invocation produced no events'
-            raise ValueError(message)
-        return response_from_stream_events(events)
+        if not callable(getattr(self._scope, 'astream', None)):
+            return await asyncio.to_thread(self.invoke, *args, **kwargs)
+        return await response_from_async_events(self.astream(*args, **kwargs))
 
     def stream(self, *args: object, **kwargs: object) -> Iterator[StreamEvent]:
         """Stream events while routing matching event payloads to ``on_event``."""
@@ -381,60 +375,10 @@ def coerce_structured_response(
 
 def response_from_stream_events(events: Iterable[StreamEvent]) -> InvokeResponse:
     """Project a consumed event stream into the closest v2 ``InvokeResponse`` shape."""
-    event_items = list(events)
-    if not event_items:
-        message = 'events invocation produced no events'
-        raise ValueError(message)
-
-    terminal = _terminal_event(event_items)
-    data = terminal.data
-    payload = _mapping_value(data.get('payload')) or {}
-    _raise_for_terminal_error(terminal, data, payload, events=event_items)
-    final_message, restorations = _final_message(data, payload, terminal)
-    content = final_message.content if isinstance(final_message.content, str) else ''
-    usage = _mapping_value(payload.get('usage')) or _mapping_value(data.get('usage')) or {}
-    result = payload.get('result', data.get('result'))
-    tool_calls = _mapping_value(payload.get('tool_calls')) or {}
-    run_config = (
-        _mapping_value(payload.get('run_config')) or _mapping_value(data.get('run_config')) or {}
-    )
-
-    return InvokeResponse(
-        final_message=final_message,
-        organization_id=_first_string(payload.get('organization_id')),
-        project_id=_first_string(payload.get('project_id')),
-        session_id=_first_string(payload.get('session_id'), data.get('session_id')) or 'ses-events',
-        thread_id=_first_string(
-            payload.get('thread_id'),
-            data.get('thread_id'),
-            run_config.get('thread_id'),
-        ),
-        root_event_id=(
-            _first_string(
-                payload.get('root_event_id'),
-                data.get('root_event_id'),
-                data.get('event_id'),
-            )
-            or 'evt-events-root'
-        ),
-        event_positions=[event.position for event in event_items],
-        usage=cast('JsonObject', usage),
-        stop_reason=_first_string(payload.get('stop_reason'), data.get('stop_reason')),
-        tool_call_count=_int_value(
-            tool_calls.get('count'),
-            payload.get('tool_call_count'),
-            data.get('tool_call_count'),
-        ),
-        tool_names=_string_list(
-            tool_calls.get('names') or payload.get('tool_names') or data.get('tool_names'),
-        ),
-        response=content,
-        private_value_restorations=restorations,
-        privacy_guidance=_object_list(payload.get('privacy_guidance')),
-        result=result,
-        assistant_id=_first_string(payload.get('assistant_id'), data.get('assistant_id')),
-        artifacts=tuple(final_message.artifact_refs or ()),
-    )
+    response = StreamResponse()
+    for event in events:
+        response.add(event)
+    return response.finish()
 
 
 def resolve_max_concurrency(max_concurrency: int | None, input_count: int) -> int:
@@ -444,7 +388,7 @@ def resolve_max_concurrency(max_concurrency: int | None, input_count: int) -> in
     ``ThreadPoolExecutor`` default) so ``batch()`` and ``abatch()`` share one
     bound. The result never exceeds the input count.
     """
-    if max_concurrency is not None and max_concurrency < 1:
+    if max_concurrency is not None and (type(max_concurrency) is not int or max_concurrency < 1):
         message = 'max_concurrency must be greater than 0'
         raise ValueError(message)
     if input_count < 1:
@@ -473,18 +417,11 @@ def run_batch(
     if max_workers == 0:
         return []
 
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [
-            executor.submit(_invoke_batch_item, scope, item, dict(invoke_kwargs))
-            for item in input_items
-        ]
-        if not return_exceptions:
-            return [future.result() for future in futures]
-        results: list[InvokeResponse | BaseException] = []
-        for future in futures:
-            error = future.exception()
-            results.append(error if error is not None else future.result())
-        return results
+    def invoke(item: object) -> InvokeResponse:
+        method = cast('Callable[..., InvokeResponse]', _scope_method(scope, 'invoke'))
+        return method(item, **invoke_kwargs)
+
+    return threaded_map(input_items, invoke, max_workers, return_exceptions=return_exceptions)
 
 
 async def run_abatch(
@@ -505,31 +442,18 @@ async def run_abatch(
     if max_workers == 0:
         return []
 
-    semaphore = asyncio.Semaphore(max_workers)
-
-    async def _invoke_one(input_item: object) -> InvokeResponse:
-        async with semaphore:
-            ainvoke = cast(
-                'Callable[..., Awaitable[InvokeResponse]]',
-                _scope_method(scope, 'ainvoke'),
+    async def invoke(item: object) -> InvokeResponse | BaseException:
+        try:
+            method = cast(
+                'Callable[..., Awaitable[InvokeResponse]]', _scope_method(scope, 'ainvoke')
             )
-            return await ainvoke(input_item, **dict(invoke_kwargs))
+            return await method(item, **invoke_kwargs)
+        except (Exception, asyncio.CancelledError) as error:
+            if return_exceptions:
+                return error
+            raise
 
-    return list(
-        await asyncio.gather(
-            *(_invoke_one(item) for item in input_items),
-            return_exceptions=return_exceptions,
-        ),
-    )
-
-
-def _invoke_batch_item(
-    scope: object,
-    input_item: object,
-    invoke_kwargs: dict[str, object],
-) -> InvokeResponse:
-    invoke = cast('Callable[..., InvokeResponse]', _scope_method(scope, 'invoke'))
-    return invoke(input_item, **invoke_kwargs)
+    return await ordered_map(input_items, invoke, max_workers)
 
 
 def _scope_method(scope: object, method_name: str) -> Callable[..., object]:
@@ -556,7 +480,7 @@ def _event_categories(event: StreamEvent) -> frozenset[str]:
     event_type = event.data.get('type')
     if isinstance(event_type, str):
         categories.add(event_type)
-    payload = _mapping_value(event.data.get('payload'))
+    payload = mapping_value(event.data.get('payload'))
     category = payload.get('category') if payload is not None else None
     if isinstance(category, str):
         categories.add(category)
@@ -565,13 +489,13 @@ def _event_categories(event: StreamEvent) -> frozenset[str]:
 
 def _event_payload(event: StreamEvent) -> dict[str, object]:
     if event.event_type == 'assignment_received':
-        payload = _mapping_value(event.data.get('payload')) or {}
+        payload = mapping_value(event.data.get('payload')) or {}
         session_id = event.data.get('session_id')
         if isinstance(session_id, str) and session_id:
             payload = {**payload, 'session_id': session_id}
         return {'event': 'session_start', 'payload': payload}
     if event.event_type in {'enrichment', 'system_tool_chunk'}:
-        payload = _mapping_value(event.data.get('payload'))
+        payload = mapping_value(event.data.get('payload'))
         if payload is not None:
             phase = payload.get('phase')
             if isinstance(phase, str) and phase:
@@ -579,188 +503,6 @@ def _event_payload(event: StreamEvent) -> dict[str, object]:
     payload = dict(event.data)
     payload.setdefault('category', event.event_type)
     return payload
-
-
-def _terminal_event(events: list[StreamEvent]) -> StreamEvent:
-    """Return the run's own terminal event, never a delegated child's.
-
-    A delegating run's stream carries its sub-agents' events too, each stamped with a
-    parent_session_id. A child finishing - or failing - is a tool-argument outcome inside
-    the parent's run, not the run's own ending, so child terminals never speak for the run.
-    """
-    terminal_types = {'final', 'session.completed', 'error'}
-    for event in reversed(events):
-        if event.event_type in terminal_types and not _is_child_event(event):
-            return event
-    return events[-1]
-
-
-def _is_child_event(event: StreamEvent) -> bool:
-    parent_session_id = event.data.get('parent_session_id')
-    return isinstance(parent_session_id, str) and bool(parent_session_id)
-
-
-def _raise_for_terminal_error(
-    terminal: StreamEvent,
-    data: Mapping[str, object],
-    payload: Mapping[str, object],
-    *,
-    events: Iterable[StreamEvent] = (),
-) -> None:
-    """Raise the run's terminal error, naming it as precisely as the wire allows.
-
-    BENCH-2026-08-16 (claude): durable error events deliberately carry no message -
-    `durable_tool_outcome_source` and the loop error projection both drop it rather than
-    persist free text - but they DO carry `error_code`, a stable enumerated token. Reading
-    only `message` meant every such failure surfaced as the bare string "invoke failed":
-    the complex-types demo died on `structured_output_invalid_json` and said nothing at
-    all, in the trace panel or in the raised exception. Preferring the code over the
-    fallback names the failure without putting provider or customer text on the wire.
-    """
-    if terminal.event_type != 'error':
-        return
-    error_type = _first_string(payload.get('error_type'), data.get('error_type'))
-    error_code = _first_string(payload.get('error_code'), data.get('error_code'))
-    refusal_reason = (
-        _repeated_tool_failure_reason(events) if error_code == 'tool_repeated_failure' else None
-    )
-    if error_code == 'redacted_message_attachment_unshieldable':
-        refusal_reason = (
-            'This attachment cannot be redacted in the message path and will not be sent '
-            'to a model. For video or audio, provide a transcript produced in your private '
-            'environment and send it as a text attachment in a redacted message.'
-        )
-    if error_code == 'thread_user_mismatch':
-        refusal_reason = (
-            'thread_user_mismatch: this thread belongs to another user. Continue it with '
-            "the owner's user_id, or start a new thread."
-        )
-    message = (
-        _first_string(payload.get('message'), data.get('message'))
-        or refusal_reason
-        or error_code
-        or _first_string(payload.get('termination_reason'), data.get('termination_reason'))
-        or 'invoke failed'
-    )
-    # Thread P2. A run refused by the durable privacy boundary carried a field path on
-    # the terminal receipt and nothing surfaced it, so callers read a bare
-    # `durable_event_refused` and had no way to tell WHICH field ended the run. The path
-    # is structure - a projection name and field names, value-free by construction at
-    # the boundary that produced it - so it is safe to put in the raised detail.
-    refused_path = _first_string(payload.get('refused_path'), data.get('refused_path'))
-    if refused_path is not None:
-        message = f'{message} at {refused_path}'
-    detail = f'{error_type}: {message}' if error_type is not None else message
-    error = (
-        DurableBoundaryRefusedError(detail, refused_path=refused_path)
-        if error_code == _DURABLE_BOUNDARY_REFUSED_CODE
-        else MaivnSDKError(detail)
-    )
-    error.session_id = _first_string(payload.get('session_id'), data.get('session_id'))
-    error.root_event_id = _first_string(payload.get('root_event_id'), data.get('root_event_id'))
-    attach_error_diagnostics(error, payload, data)
-    raise error
-
-
-def _repeated_tool_failure_reason(events: Iterable[StreamEvent]) -> str | None:
-    """Recover the latest stable tool-error code hidden by a retry terminal."""
-    for event in reversed(list(events)):
-        if event.event_type != 'system_tool_error' or _is_child_event(event):
-            continue
-        event_payload = _mapping_value(event.data.get('payload')) or event.data
-        outcome = _mapping_value(event_payload.get('outcome')) or {}
-        error = _mapping_value(outcome.get('error')) or {}
-        error_code = _first_string(error.get('error_code'), error.get('code'))
-        if error_code is not None:
-            return error_code
-    return None
-
-
-def _final_message(
-    data: Mapping[str, object],
-    payload: Mapping[str, object],
-    event: StreamEvent,
-) -> tuple[Message, list[JsonObject]]:
-    for source, path in (
-        (payload, '/message'),
-        (payload, '/final_message'),
-        (data, '/final_message'),
-    ):
-        message_payload = source.get(path[1:])
-        if not message_payload:
-            continue
-        if isinstance(message_payload, Mapping):
-            message = message_from_event(cast('Mapping[str, object]', message_payload), data)
-            spans = project_private_restorations(
-                source.get('private_value_restorations'),
-                f'{path}/content',
-                '/response',
-                length=len(message.content) if isinstance(message.content, str) else 0,
-            )
-            return message, cast('list[JsonObject]', spans)
-        break
-    content = ''
-    restorations: list[JsonObject] = []
-    for source, path in ((payload, '/content'), (payload, '/response'), (data, '/content')):
-        candidate = source.get(path[1:])
-        if isinstance(candidate, str) and candidate:
-            content = candidate
-            restorations = cast(
-                'list[JsonObject]',
-                project_private_restorations(
-                    source.get('private_value_restorations'),
-                    path,
-                    '/response',
-                    length=len(content),
-                ),
-            )
-            break
-    message = Message(
-        message_id=_first_string(payload.get('message_id'), data.get('message_id'))
-        or f'msg-event-{event.position}',
-        role='assistant',
-        content=content,
-        ts=_first_string(payload.get('ts'), data.get('ts')) or '1970-01-01T00:00:00Z',
-    )
-    return message, restorations
-
-
-def _mapping_value(value: object) -> dict[str, object] | None:
-    if isinstance(value, Mapping):
-        return dict(cast('Mapping[str, object]', value))
-    return None
-
-
-def _object_list(value: object) -> list[JsonObject]:
-    if not isinstance(value, list):
-        return []
-    return [
-        dict(cast('JsonObject', item))
-        for item in cast('list[object]', value)
-        if isinstance(item, dict)
-    ]
-
-
-def _first_string(*values: object) -> str | None:
-    for value in values:
-        if isinstance(value, str) and value:
-            return value
-    return None
-
-
-def _int_value(*values: object) -> int:
-    for value in values:
-        if isinstance(value, bool):
-            continue
-        if isinstance(value, int):
-            return value
-    return 0
-
-
-def _string_list(value: object) -> list[str]:
-    if isinstance(value, list):
-        return [str(item) for item in cast('list[object]', value)]
-    return []
 
 
 __all__ = [

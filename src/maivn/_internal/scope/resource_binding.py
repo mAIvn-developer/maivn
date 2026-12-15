@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Protocol, cast
 
+from maivn._internal.concurrency import run_file_io
 from maivn._internal.errors import ResourceRegistrationError
 from maivn._internal.resources import ResourceScopeRequest, ResourceUploadOptions
 
 if TYPE_CHECKING:
     from maivn._internal.client import Client
     from maivn._internal.scope.types import ResourceSpec, ScopeResourceBindingType
+
+
+_registration_lock = Lock()
+_registrations: dict[int, Future[None]] = {}
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,29 +49,33 @@ async def aregister_scope_resources_once(
     scope_name: str,
     scope_binding_type: ScopeResourceBindingType,
 ) -> None:
-    """Register and bind a scope's declared resources exactly once.
+    """Share a single registration across concurrent calls and event loops."""
+    identity = id(scope)
+    while True:
+        with _registration_lock:
+            if getattr(scope, '_registered_resource_ids', None) is not None:
+                return
+            pending = _registrations.get(identity)
+            if pending is None:
+                owned: Future[None] = Future()
+                _registrations[identity] = owned
+                break
+        await asyncio.shield(asyncio.wrap_future(pending))
 
-    Uses the same dynamic-attribute shim as the tool cache: Agent and Swarm are
-    independent dataclasses, so shared scope state is reached by name rather than
-    through a common base they do not have.
-    """
-    if getattr(scope, '_registered_resource_ids', None) is not None:
-        return
-    # Registration is awaited inline rather than cached as a Task. A Task belongs to the
-    # loop that created it, and a scope legitimately outlives one loop - a batch run drives
-    # several - so a cached Task is awaited from a loop it does not belong to and raises
-    # "attached to a different loop".
-    #
-    # Nothing is lost by dropping the cache: registration is idempotent at the server, which
-    # deduplicates on the content hash within a tenant. Two callers racing here register the
-    # same bytes and the second one resolves to the first one's resource.
-    resource_ids = await _aregister_scope_resources(
-        cast('Client', getattr(scope, '_client', None)),
-        scope.resources,
-        scope_name=scope_name,
-        scope_binding_type=scope_binding_type,
-    )
-    setattr(scope, '_registered_resource_ids', resource_ids)  # noqa: B010 - dynamic scope shim.
+    try:
+        resource_ids = await _aregister_scope_resources(
+            cast('Client', getattr(scope, '_client', None)),
+            tuple(scope.resources),
+            scope_name=scope_name,
+            scope_binding_type=scope_binding_type,
+        )
+        setattr(scope, '_registered_resource_ids', resource_ids)  # noqa: B010 - dynamic scope shim.
+    finally:
+        # A failed or cancelled owner releases future calls to retry. Publishing
+        # only completion keeps its exception and cancellation local to that caller.
+        with _registration_lock:
+            del _registrations[identity]
+        owned.set_result(None)
 
 
 async def _aregister_scope_resources(
@@ -74,14 +86,22 @@ async def _aregister_scope_resources(
     scope_binding_type: ScopeResourceBindingType,
 ) -> list[str]:
     """Upload and bind the normalized resources declared by one scope."""
-    declarations = [
-        _scope_resource_declaration(
-            spec,
-            index=index,
-            scope_binding_type=scope_binding_type,
-        )
-        for index, spec in enumerate(resources)
-    ]
+    if not resources:
+        return []
+
+    def collect() -> list[_ScopeResourceDeclaration]:
+        return [
+            _scope_resource_declaration(
+                spec,
+                index=index,
+                scope_binding_type=scope_binding_type,
+            )
+            for index, spec in enumerate(resources)
+        ]
+
+    declarations = (
+        await run_file_io(collect) if any('file' in spec for spec in resources) else collect()
+    )
     resource_ids: list[str] = []
     for declaration in declarations:
         try:

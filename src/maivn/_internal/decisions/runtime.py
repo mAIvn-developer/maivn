@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 from time import perf_counter
 
 from maivn._internal.api.async_stream import run_blocking
+from maivn._internal.concurrency import ordered_map
 from maivn._internal.decisions.models import (
     DecisionAnswer,
     DecisionAttempt,
@@ -122,7 +123,7 @@ class DecisionClient:
                         if prediction.confidence >= self._config.min_confidence
                         else DecisionStatus.LOW_CONFIDENCE
                     )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 status = DecisionStatus.TIMEOUT
             except ProviderError as exc:
                 failure = exc
@@ -210,20 +211,7 @@ class DecisionClient:
             and isinstance(self._provider, BatchDecisionBackend)
         ):
             return await self._native_batch(requests, max_concurrency=max_concurrency)
-        semaphore = asyncio.Semaphore(max_concurrency)
-
-        async def one(request: DecisionRequest) -> DecisionResult:
-            async with semaphore:
-                return await self.adecide(request)
-
-        tasks = [asyncio.create_task(one(request)) for request in requests]
-        try:
-            return await asyncio.gather(*tasks)
-        except BaseException:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+        return await ordered_map(tuple(requests), self.adecide, max_concurrency)
 
     async def _native_batch(
         self,
@@ -243,24 +231,14 @@ class DecisionClient:
         size = self._config.max_batch_questions
         for indices in groups.values():
             units.extend(indices[offset : offset + size] for offset in range(0, len(indices), size))
-        semaphore = asyncio.Semaphore(max_concurrency)
 
         async def unit(indices: list[int]) -> list[DecisionResult]:
-            async with semaphore:
-                if validated[indices[0]].privacy != 'public' or (
-                    validated[indices[0]].images and validated[indices[0]].private_data
-                ):
-                    return [await self.adecide(validated[indices[0]])]
-                return await self._native_unit([validated[index] for index in indices])
+            first = validated[indices[0]]
+            if first.privacy != 'public' or (first.images and first.private_data):
+                return [await self.adecide(first)]
+            return await self._native_unit([validated[index] for index in indices])
 
-        tasks = [asyncio.create_task(unit(indices)) for indices in units]
-        try:
-            chunks = await asyncio.gather(*tasks)
-        except BaseException:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+        chunks = await ordered_map(units, unit, max_concurrency)
         ordered = {
             index: result
             for indices, chunk in zip(units, chunks, strict=True)
@@ -281,7 +259,7 @@ class DecisionClient:
             )
             if len(outcomes) != len(requests):
                 raise ProviderError(DecisionStatus.INVALID, provider=None)  # noqa: TRY301 - guard provider contract.
-        except asyncio.TimeoutError:
+        except TimeoutError:
             outcomes = [ProviderError(DecisionStatus.TIMEOUT, provider=None) for _ in requests]
         except ProviderError as exc:
             outcomes = [exc] + [

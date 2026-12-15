@@ -193,7 +193,7 @@ def test_cancellation_cleanup_is_bounded_and_leaves_no_pending_request(
     assert transport.stream.closed
 
 
-@pytest.mark.parametrize('event_type', ['final', 'error'])
+@pytest.mark.parametrize('event_type', ['final', 'error', 'session.completed'])
 @pytest.mark.parametrize('complete', [False, True])
 def test_root_terminal_event_does_not_send_cancellation(event_type: str, *, complete: bool) -> None:
     """Closing immediately after a root terminal event must not cancel a completed invocation."""

@@ -1,3 +1,11 @@
+# Migrating to maivn 3.3
+
+Use Python 3.11 or newer. Create a fresh virtual environment and reinstall
+your dependencies. If you use Studio or Tools, upgrade them to 2.7.0 and
+3.1.0 respectively. Regenerate your lockfile and check `python -m pip check`.
+The SDK no longer installs `orjson`. If another dependency still needs it,
+review that package separately.
+
 # Migrating to maivn 3.0
 
 maivn 3.0 removes every setting that was accepted and had no effect, and wires five settings to the controls they named. A removed name now raises `TypeError` (a keyword) or a pydantic `ValidationError` (a model field), and most messages say what to use instead. Nothing else about the platform API changes.
@@ -58,7 +66,8 @@ pip install "maivn[fastapi,otel,rich]==2.0.0"   # optional extras
 pip install "maivn-tools==2.0.0"                # optional connectors, Python 3.12+
 ```
 
-Python 3.10 or later is required for `maivn`; `maivn-tools` requires 3.12 or later.
+These pins describe the historical 2.0 release. Follow the current installation
+instructions above for a new project.
 
 ## What changed in the package
 
@@ -66,7 +75,7 @@ Python 3.10 or later is required for `maivn`; `maivn-tools` requires 3.12 or lat
 | --- | --- | --- |
 | Contracts | `maivn-shared` | `maivn-contracts` (new package, 0.1.0) |
 | Private data storage | not included | `private-data-vault` (new package, 0.1.0, Rust extension with abi3 wheels) |
-| HTTP client and models | not declared | `httpx`, `orjson`, `pydantic` 2.13.5 or later, `pydantic-settings` |
+| HTTP client and models | not declared | `httpx`, `pydantic` 2.13.5 or later, `pydantic-settings` |
 | Terminal output | `rich` required | `rich` optional, via `maivn[rich]` |
 | Removed dependencies | | `docstring-parser`, `prompt-toolkit`, `python-dotenv`, `tzlocal` |
 | Console script | `maivn` | `maivn` (unchanged name) |

@@ -46,10 +46,11 @@ placeholder where an earlier turn's discovered value would have been.
 
 from __future__ import annotations
 
-import asyncio
 import json
 from importlib import import_module
 from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
+
+from maivn._internal.concurrency import run_file_io, run_owned_worker
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -147,18 +148,18 @@ class EncryptedFilePrivateDataStore:
         """Merge pairs into the thread's sealed map."""
         if not mapping:
             return
-        await asyncio.to_thread(self._remember_sync, thread_id, dict(mapping))
+        await run_owned_worker(self._remember_sync, thread_id, dict(mapping))
 
     async def resolve(self, thread_id: str, placeholders: Sequence[str]) -> dict[str, str]:
         """Return persisted values for the placeholders, or the whole map."""
-        stored = await asyncio.to_thread(self._load_sync, thread_id)
+        stored = await run_file_io(self._load_sync, thread_id)
         if not placeholders:
             return stored
         return {key: stored[key] for key in placeholders if key in stored}
 
     async def forget(self, thread_id: str) -> None:
         """Hard-delete the thread's sealed record. Idempotent."""
-        await asyncio.to_thread(self._vault.purge, _TENANT, thread_id)
+        await run_owned_worker(self._vault.purge, _TENANT, thread_id)
 
     def _remember_sync(self, thread_id: str, mapping: dict[str, str]) -> None:
         payload = json.dumps(mapping, ensure_ascii=True, sort_keys=True).encode('utf-8')

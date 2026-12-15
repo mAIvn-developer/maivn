@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from maivn._internal.api.async_stream import run_blocking
+from maivn._internal.concurrency import ordered_map
 from maivn._internal.decisions.models import (
     DecisionAnswer,
     DecisionChoice,
@@ -21,8 +22,7 @@ from maivn._internal.decisions.usage import summarize_decision_usage
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
-
-    from typing_extensions import Self
+    from typing import Self
 
     from maivn._internal.decisions.runtime import DecisionClient
     from maivn._internal.token_usage import TokenUsageByCategory
@@ -234,7 +234,7 @@ class DecisionCandidateMatcher:
 
         try:
             await asyncio.wait_for(collect(), timeout=self._config.timeout_seconds)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             return baseline('timeout')
         except Exception:  # noqa: BLE001 - optional selection never destroys local retrieval.
             return baseline('unavailable')
@@ -269,17 +269,4 @@ class DecisionCandidateMatcher:
             message = 'Matching max_concurrency must be a positive integer'
             raise ValueError(message)
         validated = [DecisionMatchRequest.model_validate(request) for request in requests]
-        semaphore = asyncio.Semaphore(max_concurrency)
-
-        async def one(request: DecisionMatchRequest) -> DecisionMatchResult:
-            async with semaphore:
-                return await self.amatch(request)
-
-        tasks = [asyncio.create_task(one(request)) for request in validated]
-        try:
-            return await asyncio.gather(*tasks)
-        except BaseException:
-            for task in tasks:
-                task.cancel()
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+        return await ordered_map(validated, self.amatch, max_concurrency)

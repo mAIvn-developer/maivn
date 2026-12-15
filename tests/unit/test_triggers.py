@@ -36,6 +36,21 @@ def _client() -> Client:
     )
 
 
+@pytest.mark.parametrize('version', [False, True, 0, -1, 1.5])
+def test_rejected_target_keeps_previous_agent_and_version(version: object) -> None:
+    """An invalid update cannot mix a new agent with the previously pinned version."""
+    builder = (
+        TriggerInvocationBuilder(None, ManualSource(kind='manual', phase='phase_1'))
+        .key('example')
+        .target('first-agent', version=1)
+        .asking('Generated message')
+    )
+    original = builder.declaration_payload()
+    with pytest.raises(ValueError, match='trigger target version must be positive'):
+        builder.target('second-agent', version=cast('int', version))
+    assert builder.declaration_payload() == original
+
+
 def _scenario_response(
     *,
     scenario_id: str,

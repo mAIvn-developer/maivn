@@ -424,8 +424,10 @@ def test_a_long_run_keeps_its_lease_alive() -> None:
     )
     release = asyncio.Event()
     extended = asyncio.Event()
+    started = asyncio.Event()
 
     async def slow(_work: ClaimedWork) -> str:
+        started.set()
         await release.wait()
         return 'done'
 
@@ -451,6 +453,8 @@ def test_a_long_run_keeps_its_lease_alive() -> None:
         )
         task = asyncio.ensure_future(loop._perform(work))  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001 - the keepalive is
         # deliberately private; this test is the one place its behaviour is pinned.
+        await started.wait()
+        loop.rebind(WorkClaimer(client, process_id='prc-2'))
         while not stub.reports_of('working'):
             await asyncio.sleep(0)
             if len(stub.reports) > _KEEPALIVE_REPORT_BUDGET:
@@ -462,6 +466,7 @@ def test_a_long_run_keeps_its_lease_alive() -> None:
     asyncio.run(drive())
 
     assert extended.is_set()
+    assert all(report['process_id'] == 'prc-1' for report in stub.reports)
     assert stub.reports_of('working')
     assert len(stub.reports_of('completed')) == 1
 

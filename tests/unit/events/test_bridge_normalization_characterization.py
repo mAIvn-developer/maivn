@@ -15,10 +15,14 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, cast
 
+import pytest
+
 from maivn.events import EventBridge
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Coroutine
+
+    from maivn.events._bridge.security import BridgeAudience
 
 
 def _history(
@@ -558,3 +562,51 @@ def test_blank_agent_name_shares_the_unknown_agent_card() -> None:
         await bridge.emit_agent_assignment('unknown-agent', 'completed')
 
     assert _ids(_script, 'assignment_id') == ['agent', 'agent']
+
+
+@pytest.mark.parametrize('event_type', ['tool_event', 'system_tool_complete'])
+@pytest.mark.parametrize(
+    ('flat_timing', 'nested_timing', 'expected'),
+    [(0, 12, 0), (None, 12, 12), (True, 12, None), (-1, 12, None), (1.5, 12, None)],
+)
+def test_raw_tool_packets_use_validated_authoritative_timing(
+    event_type: str, flat_timing: object, nested_timing: object, expected: int | None
+) -> None:
+    """Raw packets keep valid zero and nested timing in both projections."""
+
+    async def _script(bridge: EventBridge) -> None:
+        await bridge.emit(
+            event_type,
+            {
+                'tool_id': 'timed-call',
+                'duration_ms': flat_timing,
+                'tool': {'duration_ms': nested_timing},
+            },
+        )
+
+    (data,) = _history(_script)
+    assert data['duration_ms'] == expected
+    assert cast('dict[str, object]', data['tool'])['duration_ms'] == expected
+
+
+@pytest.mark.parametrize('audience', ['internal', 'frontend_safe'])
+def test_raw_tool_packet_does_not_promote_private_key_carriers(audience: BridgeAudience) -> None:
+    """The raw tool route does not expose arbitrary private key metadata."""
+    bridge = EventBridge('s-timed', schema_validation='off', audience=audience)
+    value = 'synthetic-private-tool-value'
+    asyncio.run(
+        bridge.emit(
+            'tool_event',
+            {
+                'duration_ms': 19,
+                'private_data_keys': [{'name': value}, value],
+                'tool': {'private_data_keys': [value]},
+            },
+        )
+    )
+
+    (packet,) = bridge.get_history()
+    data = cast('dict[str, object]', packet['data'])
+    assert data['private_data_keys'] == []
+    assert cast('dict[str, object]', data['tool'])['private_data_keys'] == []
+    assert value not in repr(packet)

@@ -5,17 +5,12 @@ from __future__ import annotations
 import asyncio
 import base64
 import hmac
-import os
 import re
 import secrets
-import tempfile
 import time
 from contextlib import suppress
-from contextvars import copy_context
-from datetime import datetime, timezone
-from pathlib import Path
-from queue import Full, Queue
-from threading import Event, Thread
+from datetime import UTC, datetime
+from threading import Lock
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, SupportsIndex, TypeVar, cast
 from urllib.parse import urlsplit
 
@@ -43,13 +38,18 @@ from maivn_contracts.artifacts import (
 )
 from pydantic import BaseModel, ConfigDict, StrictStr
 
+from maivn._internal._private_artifact_transfer import save_private_stream as _save_private_stream
+from maivn._internal._private_artifact_transfer import stream_private_bytes
 from maivn._internal.api.async_stream import run_blocking
+from maivn._internal.concurrency import run_with_timeout
+from maivn._internal.errors import AsyncContextError
 from maivn._internal.tls import tls_context
 from maivn._internal.transport.leases import lease_transport
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Callable, Iterator, Mapping
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator, Mapping
     from os import PathLike
+    from pathlib import Path
 
     from maivn_contracts.artifacts import GeneratedFile
 
@@ -202,6 +202,7 @@ class PrivateArtifactsClient:
         self._vault_origin = vault_origin
         self._vault_transport = vault_transport
         self._timeout_seconds = timeout_seconds
+        self._file_proofs_lock = Lock()
         self._file_proofs: dict[tuple[str, str, int], tuple[float, TransientVaultClientProof]] = {}
 
     def new_retrieval_proof(self) -> TransientVaultClientProof:
@@ -275,16 +276,20 @@ class PrivateArtifactsClient:
         output_index: int,
     ) -> TransientVaultClientProof:
         """Retain a bounded transient proof so exact publication retries remain identical."""
-        now = time.monotonic()
-        self._file_proofs = {key: item for key, item in self._file_proofs.items() if item[0] > now}
         key = (session_id, call_id, output_index)
-        existing = self._file_proofs.get(key)
-        if existing is not None:
-            return existing[1]
-        if len(self._file_proofs) >= _MAX_FILE_PROOFS:
-            raise PrivateArtifactError
-        proof = self.new_retrieval_proof()
-        return self._file_proofs.setdefault(key, (now + _FILE_PROOF_TTL_SECONDS, proof))[1]
+        with self._file_proofs_lock:
+            now = time.monotonic()
+            self._file_proofs = {
+                identity: item for identity, item in self._file_proofs.items() if item[0] > now
+            }
+            existing = self._file_proofs.get(key)
+            if existing is not None:
+                return existing[1]
+            if len(self._file_proofs) >= _MAX_FILE_PROOFS:
+                raise PrivateArtifactError
+            proof = self.new_retrieval_proof()
+            self._file_proofs[key] = (now + _FILE_PROOF_TTL_SECONDS, proof)
+            return proof
 
     async def aingest_file(
         self,
@@ -555,7 +560,7 @@ class PrivateArtifactsClient:
         if (
             delivery.credential_delivery != 'delivered'
             or credential is None
-            or rfc3339(delivery.expires_at) <= datetime.now(timezone.utc)
+            or rfc3339(delivery.expires_at) <= datetime.now(UTC)
         ):
             raise PrivateArtifactError
         credential_digest = vault_retrieval_session_credential_digest(credential)
@@ -764,7 +769,7 @@ class PrivateArtifactsClient:
         delivery = response_model(approval_response, VaultGrantCredentialDelivery)
         credential = delivery.grant_credential
         if delivery.intent_id != admitted.intent_id or rfc3339(delivery.expires_at) <= datetime.now(
-            timezone.utc
+            UTC
         ):
             raise PrivateArtifactError
         if (
@@ -828,12 +833,16 @@ class PrivateArtifactsClient:
             delay = _POLL_INITIAL_SECONDS
             while current.state != 'committed':
                 terminal_error = _TERMINAL_FAILURE_ERRORS.get(current.state)
-                if terminal_error is None and time.monotonic() >= deadline:
-                    terminal_error = PrivateArtifactTimeoutError
                 if terminal_error is not None:
                     break
-                await asyncio.sleep(_jittered_poll_delay(delay))
-                current = await self.astatus(accepted.server_intent_id)
+                try:
+                    current = await run_with_timeout(
+                        self._status_after_delay(accepted.server_intent_id, delay),
+                        timeout=deadline - time.monotonic(),
+                    )
+                except TimeoutError:
+                    terminal_error = PrivateArtifactTimeoutError
+                    break
                 validate_vault_effect_status_binding(work, accepted, current)
                 delay = min(delay * 2, _POLL_MAX_SECONDS)
             if terminal_error is None:
@@ -847,6 +856,12 @@ class PrivateArtifactsClient:
         if failed or result is None:
             raise PrivateArtifactError
         return result
+
+    async def _status_after_delay(
+        self, server_intent_id: str, delay: float
+    ) -> PrivateWorkIntentStatus:
+        await asyncio.sleep(_jittered_poll_delay(delay))
+        return await self.astatus(server_intent_id)
 
     async def _ticket_call(  # noqa: PLR0913 - one closed ticket request shape.
         self,
@@ -916,7 +931,7 @@ class PrivateArtifactsClient:
         ticket_url = urlsplit(str(ticket.url))
         if f'{ticket_url.scheme}://{ticket_url.netloc}' != origin or rfc3339(
             ticket.expires_at
-        ) <= datetime.now(timezone.utc):
+        ) <= datetime.now(UTC):
             raise PrivateArtifactError
         expected_digests = {
             name: _capability_digest(name, value) for name, value in capabilities.items()
@@ -972,33 +987,6 @@ def _proof_raw(proof: object) -> str:
     return object.__getattribute__(proof, '_TransientVaultClientProof__raw')
 
 
-async def _save_private_stream(
-    path: str | PathLike[str],
-    stream: AsyncGenerator[bytes, None],
-) -> Path:
-    destination = Path(path)
-    temporary_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode='wb',
-            dir=destination.parent,
-            prefix=f'.{destination.name}.',
-            suffix='.tmp',
-            delete=False,
-        ) as handle:
-            temporary_path = Path(handle.name)
-            async for chunk in stream:
-                handle.write(chunk)
-            handle.flush()
-            os.fsync(handle.fileno())
-        temporary_path.replace(destination)
-        temporary_path = None
-    finally:
-        if temporary_path is not None:
-            temporary_path.unlink(missing_ok=True)
-    return destination
-
-
 def _strict_work(work: VaultWorkRequest, *, expected_operation: str) -> VaultWorkRequest:
     normalized: VaultWorkRequest | None = None
     try:  # noqa: SIM105 - the later raise must happen outside exception context.
@@ -1047,12 +1035,12 @@ def trusted_origin(value: str | None) -> str:
 
 def rfc3339(value: str) -> datetime:
     try:
-        parsed = datetime.fromisoformat(value[:-1] + '+00:00')
+        parsed = datetime.fromisoformat(value)
     except (TypeError, ValueError):
         parsed = None
     if parsed is None or parsed.tzinfo is None:
         raise PrivateArtifactError
-    return parsed.astimezone(timezone.utc)
+    return parsed.astimezone(UTC)
 
 
 def _decode_base64url(value: str | None) -> bytes:
@@ -1214,57 +1202,19 @@ def _jittered_poll_delay(delay: float) -> float:
     return min(delay * jitter_percent / 100, _POLL_MAX_SECONDS)
 
 
-class _ByteStreamEnd:
-    """Private sentinel for the synchronous async-stream bridge."""
-
-
-def _sync_byte_stream(  # noqa: C901 - cleanup crosses async, thread, and iterator boundaries.
-    factory: Callable[[], AsyncGenerator[bytes, None]],
+def _sync_byte_stream(
+    factory: Callable[[], AsyncIterator[bytes]],
 ) -> Iterator[bytes]:
-    """Bridge one bounded async byte stream without collecting the artifact."""
-    queue: Queue[bytes | BaseException | _ByteStreamEnd] = Queue(maxsize=1)
-    stop = Event()
-    sentinel = _ByteStreamEnd()
-
-    def put_until_stopped(item: bytes | BaseException | _ByteStreamEnd) -> bool:
-        while not stop.is_set():
-            try:
-                queue.put(item, timeout=0.05)
-            except Full:
-                continue
-            return True
-        return False
-
-    async def drain() -> None:
-        stream = factory()
-        try:
-            async for chunk in stream:
-                if not await asyncio.to_thread(put_until_stopped, chunk):
-                    break
-        except BaseException as exc:  # noqa: BLE001 - cross the thread boundary intact.
-            await asyncio.to_thread(put_until_stopped, exc)
-        finally:
-            await stream.aclose()
-            await asyncio.to_thread(put_until_stopped, sentinel)
-
-    caller_context = copy_context()
-    worker = Thread(
-        target=lambda: caller_context.run(lambda: run_blocking(drain)),
-        name='maivn-private-artifact-stream',
-        daemon=True,
-    )
-    worker.start()
+    """Preserve typed refusals and never expose a producer or cleanup diagnostic."""
     try:
-        while True:
-            item = queue.get()
-            if isinstance(item, _ByteStreamEnd):
-                return
-            if isinstance(item, BaseException):
-                raise item
-            yield item
-    finally:
-        stop.set()
-        worker.join(timeout=5)
+        yield from stream_private_bytes(factory)
+    except (AsyncContextError, PrivateArtifactError):
+        raise
+    except Exception:  # noqa: BLE001, S110 - a private artifact failure carries no value.
+        pass
+    else:
+        return
+    raise PrivateArtifactError
 
 
 __all__ = [

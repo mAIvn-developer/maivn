@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -12,10 +11,8 @@ from typing import TYPE_CHECKING, cast
 from pydantic import BaseModel
 
 from maivn._internal.api.async_stream import close_async_iterator
-from maivn._internal.compat.invocation import (
-    coerce_structured_response,
-    response_from_stream_events,
-)
+from maivn._internal.compat.invocation import coerce_structured_response
+from maivn._internal.concurrency import ordered_map
 from maivn._internal.decisions.flow_models import (
     DecisionContext,
     DecisionInvocationResult,
@@ -25,9 +22,10 @@ from maivn._internal.decisions.flow_models import (
 from maivn._internal.decisions.gates import DecisionGate, blocking_gate, check_choices, gate_values
 from maivn._internal.decisions.models import DecisionRequest, DecisionResult
 from maivn._internal.models import RunOptions
-from maivn._internal.scope.options import response_with_thread_id
+from maivn._internal.stream_response import StreamResponse, response_with_thread_id
 
 if TYPE_CHECKING:
+    import asyncio
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable
 
     from maivn._internal.decisions.runtime import DecisionClient
@@ -77,19 +75,6 @@ def context(
     return DecisionContext(_freeze(original), deepcopy(response), immutable_results(results))
 
 
-async def drain(tasks: list[asyncio.Task[object]]) -> None:
-    """Cancel owned tasks and await cleanup even under repeated caller cancellation."""
-    for task in tasks:
-        task.cancel()
-    completion = asyncio.gather(*tasks, return_exceptions=True)
-    while not completion.done():
-        try:
-            await asyncio.shield(completion)
-        except asyncio.CancelledError:  # noqa: PERF203 - drain survives repeated cancellation.
-            continue
-    completion.result()
-
-
 async def run_stage(
     stage: DecisionStage,
     snapshot: DecisionContext,
@@ -110,8 +95,6 @@ async def run_stage(
         if name in required_values:
             check_choices(name, required_values[name], request)
         requests.append((name, request))
-    semaphore = asyncio.Semaphore(stage.max_concurrency)
-
     units = _stage_units(requests, native_batch=stage.native_batch)
 
     async def dispatch(indices: list[int]) -> list[DecisionResult]:
@@ -122,19 +105,13 @@ async def run_stage(
         return [await stage.client.adecide(requests[indices[0]][1])]
 
     async def one(indices: list[int]) -> list[DecisionResult]:
-        async with semaphore:
-            if group_operations is None:
-                async with operations:
-                    return await dispatch(indices)
-            async with group_operations, operations:
+        if group_operations is None:
+            async with operations:
                 return await dispatch(indices)
+        async with group_operations, operations:
+            return await dispatch(indices)
 
-    tasks = [asyncio.create_task(one(indices)) for indices in units]
-    try:
-        chunks = await asyncio.gather(*tasks)
-    except BaseException:
-        await drain(cast('list[asyncio.Task[object]]', tasks))
-        raise
+    chunks = await ordered_map(units, one, stage.max_concurrency)
     indexed = {
         index: answer
         for indices, chunk in zip(units, chunks, strict=True)
@@ -247,26 +224,19 @@ async def stream_execute(  # noqa: PLR0913 - same plan parameters as invoke.
             return
     invocation_input = mapper(context(original, None, records)) if mapper else deepcopy(original)
     method = cast('Callable[..., AsyncIterator[StreamEvent]]', _method(scope, 'astream'))
-    events: list[StreamEvent] = []
-    has_terminal = False
+    reducer = StreamResponse()
     async with operations:
         source = method(invocation_input, **dict(kwargs))
         try:
             async for event in source:
-                events.append(event)
-                if event.event_type in {
-                    'final',
-                    'session.completed',
-                    'error',
-                } and not event.data.get('parent_session_id'):
-                    has_terminal = True
+                reducer.add(event)
                 yield event
         finally:
             await close_async_iterator(source)
-    if not has_terminal:
+    if not reducer.has_terminal:
         message = 'Invocation stream ended without a terminal response'
         raise ValueError(message)
-    response = response_with_thread_id(response_from_stream_events(events), _thread_id(kwargs))
+    response = response_with_thread_id(reducer.finish(), _thread_id(kwargs))
     response = coerce_structured_response(response, _effective_model(output_model, kwargs))
     for stage in stages:
         if stage.at == 'after':

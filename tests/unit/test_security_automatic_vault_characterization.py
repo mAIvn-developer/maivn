@@ -167,6 +167,7 @@ def _scope(origin: str) -> str:
 def _setup_error(caught: pytest.ExceptionInfo[VaultSetupError], message: str) -> None:
     assert str(caught.value) == message
     assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
     assert caught.value.__suppress_context__
     assert _SENTINEL not in str(caught.value)
 

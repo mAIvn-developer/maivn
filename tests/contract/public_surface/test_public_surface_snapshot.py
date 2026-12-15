@@ -221,7 +221,7 @@ def _clean_repr(value: object) -> str:
 
 
 def _is_type_form(value: object) -> bool:
-    """Parameterized generics and typing constructs (3.10 reports `list[int]` as a type)."""
+    """Identify parameterized generics and typing constructs."""
     return typing.get_origin(value) is not None or type(value).__module__ == 'typing'
 
 

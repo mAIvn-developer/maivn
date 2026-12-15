@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import threading
+from contextvars import ContextVar
 
 import pytest
 
@@ -14,6 +15,7 @@ from maivn._internal.compat.invocation import (
     run_abatch,
     run_batch,
 )
+from maivn._internal.concurrency import cancel_and_drain
 
 
 class _FlakyScope:
@@ -129,3 +131,154 @@ def test_agent_and_swarm_batch_forward_return_exceptions(monkeypatch: pytest.Mon
     async_results = asyncio.run(swarm.abatch(['bad', 'b'], return_exceptions=True))
     assert isinstance(async_results[0], RuntimeError)
     assert async_results[1] == 'b'
+
+
+def test_abatch_keeps_only_a_window_of_isolated_tasks() -> None:
+    """Each call has its own context, and a large batch has no task per pending input."""
+    marker: ContextVar[int] = ContextVar('batch_marker', default=-1)
+    limit = 3
+    count = 120
+    peak = 0
+
+    class Probe:
+        async def ainvoke(self, value: int) -> int:
+            nonlocal peak
+            peak = max(peak, len(asyncio.all_tasks()))
+            assert marker.get() == -1
+            marker.set(value)
+            await asyncio.sleep(0)
+            return marker.get()
+
+    results = asyncio.run(
+        run_abatch(Probe(), range(count), max_concurrency=limit, invoke_kwargs={})
+    )
+    assert results == list(range(count))
+    assert peak <= limit + 1
+
+
+def test_abatch_failure_drains_running_calls_without_starting_waiters() -> None:
+    """A failed invocation cannot leave detached work or dispatch the rest of the input."""
+    started: list[int] = []
+    stopped: list[int] = []
+
+    async def exercise() -> None:
+        ready = asyncio.Event()
+
+        class Probe:
+            async def ainvoke(self, value: int) -> None:
+                started.append(value)
+                try:
+                    if value == 0:
+                        await ready.wait()
+                        message = 'first failure'
+                        raise LookupError(message)
+                    ready.set()
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.append(value)
+
+        with pytest.raises(LookupError, match='first failure'):
+            await asyncio.wait_for(
+                run_abatch(Probe(), range(50), max_concurrency=2, invoke_kwargs={}), timeout=3
+            )
+        assert sorted(started) == [0, 1]
+        assert sorted(stopped) == [0, 1]
+        assert asyncio.all_tasks() == {asyncio.current_task()}
+
+    asyncio.run(exercise())
+
+
+def test_abatch_caller_cancellation_never_becomes_an_item_result() -> None:
+    """Even with return_exceptions, cancellation belongs to the caller."""
+
+    async def exercise() -> None:
+        started = asyncio.Event()
+        closed = asyncio.Event()
+
+        class Probe:
+            async def ainvoke(self, _value: int) -> None:
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    await asyncio.sleep(0)
+                    closed.set()
+
+        task = asyncio.create_task(
+            run_abatch(
+                Probe(), range(10), max_concurrency=1, invoke_kwargs={}, return_exceptions=True
+            )
+        )
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert closed.is_set()
+
+    asyncio.run(exercise())
+
+
+def test_batch_failure_order_is_independent_of_thread_completion_order() -> None:
+    """Blocking batches drain all submitted inputs and raise in input order."""
+    finished = threading.Event()
+    later = threading.Event()
+
+    class Probe:
+        def invoke(self, value: int) -> None:
+            if value == 0:
+                assert finished.wait(3)
+                message = 'first input'
+                raise ValueError(message)
+            if value == 1:
+                finished.set()
+                message = 'earlier completion'
+                raise LookupError(message)
+            later.set()
+
+    with pytest.raises(ValueError, match='first input'):
+        run_batch(Probe(), range(5), max_concurrency=2, invoke_kwargs={})
+    assert later.is_set()
+
+
+def test_cancellation_during_cleanup_propagates_after_the_sibling_finishes() -> None:
+    """A cancellation first delivered while draining must still reach the owner."""
+
+    async def exercise() -> None:
+        started, cleaning, release, finished = (asyncio.Event() for _ in range(4))
+
+        async def sibling() -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cleaning.set()
+                await release.wait()
+                finished.set()
+
+        child = asyncio.create_task(sibling())
+        await started.wait()
+        owner = asyncio.create_task(cancel_and_drain([child]))
+        await asyncio.wait_for(cleaning.wait(), 2)
+        try:
+            owner.cancel()
+            await asyncio.sleep(0)
+            assert not owner.done()
+            owner.cancel()
+            await asyncio.sleep(0)
+            assert not finished.is_set()
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        assert finished.is_set()
+        assert child.cancelled()
+
+    asyncio.run(exercise())
+
+
+def test_boolean_concurrency_is_not_an_integer_limit() -> None:
+    """Reject a misconfigured limit before either invocation path starts work."""
+    with pytest.raises(ValueError, match='max_concurrency'):
+        run_batch(_FlakyScope(), [1], max_concurrency=True, invoke_kwargs={})
+    with pytest.raises(ValueError, match='max_concurrency'):
+        asyncio.run(run_abatch(_FlakyScope(), [1], max_concurrency=True, invoke_kwargs={}))

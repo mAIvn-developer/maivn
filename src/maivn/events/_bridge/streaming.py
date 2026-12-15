@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, ClassVar, Protocol
 
 from .serialization import logger
@@ -168,7 +168,7 @@ def _build_keepalive_frame() -> dict[str, object]:
     subscribe to or filter a heartbeat event type. Matches sse-starlette's
     built-in ping shape.
     """
-    utc_now: datetime = datetime.now(tz=timezone.utc)
+    utc_now: datetime = datetime.now(tz=UTC)
     timestamp: str = utc_now.isoformat()
     return {'comment': f'keepalive {timestamp}'}
 
@@ -223,7 +223,7 @@ async def generate_sse_events(
                 if live_event.type in bridge.TERMINAL_EVENTS:
                     bridge.stream_mark_closed()
                     break
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 yield _build_keepalive_frame()
 
     except (asyncio.CancelledError, GeneratorExit):

@@ -209,3 +209,20 @@ def test_fingerprint_covers_only_the_prompt_content(
     assert manifest.definition_digest == definition_digest(
         instructions=instructions, model={'response': agent.model}, tool_names=()
     )
+
+
+def test_followup_cleanup_stops_a_partially_announced_process() -> None:
+    """Context entry releases a known process if the served version is malformed."""
+    methods: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        methods.append(request.method)
+        if request.method == 'POST':
+            return httpx.Response(HTTPStatus.CREATED, json={'process_id': 'prc-1'})
+        return httpx.Response(HTTPStatus.NO_CONTENT)
+
+    session = _session(handler, [])
+    with pytest.raises(MaivnSDKError, match='served'):
+        asyncio.run(session.run())
+    assert session.process_id is None
+    assert methods == ['POST', 'DELETE']

@@ -5,12 +5,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
-import time
 from typing import TYPE_CHECKING, Any
 
 from maivn_contracts.jobs import HostedJobOptions, HostedJobStatus
 
 from maivn._internal.api.async_stream import run_blocking
+from maivn._internal.concurrency import run_with_timeout
 from maivn._internal.wire import (
     invocation_options,
     message_payloads,
@@ -34,17 +34,6 @@ def _check_poll_interval(poll_interval: float) -> None:
     if not poll_interval > 0:
         message = 'poll_interval must be greater than 0 seconds'
         raise ValueError(message)
-
-
-def _next_pause(session_id: str, deadline: float | None, poll_interval: float) -> float:
-    """Return the next sleep, or raise TimeoutError once the deadline has passed."""
-    if deadline is None:
-        return poll_interval
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        message = f'hosted job {session_id} was still running when the wait timed out'
-        raise TimeoutError(message)
-    return min(poll_interval, remaining)
 
 
 def _refuse_local_tools(tools: Sequence[object]) -> None:
@@ -156,32 +145,44 @@ class HostedJobsClient:
     ) -> HostedJobStatus:
         """Poll :meth:`get` until the job leaves ``running``; return that final status.
 
-        Raises TimeoutError if ``timeout`` seconds pass first. Waiting never
-        cancels the job: it keeps running on the platform either way.
+        A positive timeout includes in-flight requests. A nonpositive timeout
+        checks once. If the job is still running, waiting raises TimeoutError
+        without cancelling the job.
         """
-        _check_poll_interval(poll_interval)
-        deadline = None if timeout is None else time.monotonic() + timeout
-        while True:
-            status = self.get(session_id)
-            if status.state != 'running':
-                return status
-            time.sleep(_next_pause(session_id, deadline, poll_interval))
+        return run_blocking(
+            lambda: self.async_wait(session_id, timeout=timeout, poll_interval=poll_interval)
+        )
 
     async def async_wait(
         self,
         session_id: str,
         *,
-        timeout: float | None = None,
+        timeout: float | None = None,  # noqa: ASYNC109 - public wait API allows a zero-time poll
         poll_interval: float = DEFAULT_JOB_POLL_INTERVAL_SECONDS,
     ) -> HostedJobStatus:
         """Asynchronously poll until the job leaves ``running``; see :meth:`wait`."""
         _check_poll_interval(poll_interval)
-        deadline = None if timeout is None else time.monotonic() + timeout
+        if timeout is None:
+            return await self._poll_to_completion(session_id, poll_interval)
+        message = f'hosted job {session_id} was still running when the wait timed out'
+        if timeout <= 0:
+            status = await self.aget(session_id)
+            if status.state != 'running':
+                return status
+            raise TimeoutError(message)
+        try:
+            return await run_with_timeout(
+                self._poll_to_completion(session_id, poll_interval), timeout=timeout
+            )
+        except TimeoutError:
+            raise TimeoutError(message) from None
+
+    async def _poll_to_completion(self, session_id: str, poll_interval: float) -> HostedJobStatus:
         while True:
             status = await self.aget(session_id)
             if status.state != 'running':
                 return status
-            await asyncio.sleep(_next_pause(session_id, deadline, poll_interval))
+            await asyncio.sleep(poll_interval)
 
     def cancel(self, session_id: str) -> HostedJobStatus:
         """Request durable cancellation; it cannot undo in-flight external effects."""

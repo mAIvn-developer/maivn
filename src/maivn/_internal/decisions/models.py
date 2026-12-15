@@ -13,7 +13,7 @@ from maivn._internal.decisions.usage import summarize_decision_usage
 from maivn._internal.token_usage import TokenUsageByCategory, TokenUsageCategory
 
 if TYPE_CHECKING:
-    from typing_extensions import Self
+    from typing import Self
 
 Text = Annotated[str, Field(min_length=1, max_length=16384)]
 PrivateText = Annotated[str, Field(min_length=1, max_length=4096)]
@@ -132,7 +132,7 @@ class DecisionPrediction(DecisionAnswer):
         return self
 
 
-class DecisionStatus(str, Enum):
+class DecisionStatus(str, Enum):  # noqa: UP042 - Preserve public MRO and formatting.
     """Safe, content-free attempt outcomes."""
 
     ACCEPTED = 'accepted'

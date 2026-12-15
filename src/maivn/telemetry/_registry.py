@@ -14,8 +14,7 @@ from ._projection import project_stream_event
 
 if TYPE_CHECKING:
     from types import TracebackType
-
-    from typing_extensions import Self
+    from typing import Self
 
     from maivn._internal.models import StreamEvent
 

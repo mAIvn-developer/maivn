@@ -9,7 +9,7 @@ import json
 import re
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
@@ -74,7 +74,7 @@ class FormPublisher:
             {
                 'form_id': form_id,
                 'submission_id': submission_id,
-                'submitted_at': datetime.now(timezone.utc),
+                'submitted_at': datetime.now(UTC),
                 'fields': fields,
             }
         )

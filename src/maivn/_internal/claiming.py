@@ -250,6 +250,12 @@ class WorkClaimer:
             raise
 
 
+@dataclass(frozen=True, slots=True)
+class _HeldClaim:
+    work: ClaimedWork
+    claimer: WorkClaimer
+
+
 class WorkLoop:
     """Claims work, runs it here, reports the result, forever.
 
@@ -275,12 +281,12 @@ class WorkLoop:
         self._idle = idle_poll_seconds
         self._keepalive = keepalive_interval_seconds
         self._listener = listener
-        self._held: ClaimedWork | None = None
+        self._held: _HeldClaim | None = None
 
     @property
     def held(self) -> ClaimedWork | None:
         """Return the claim this loop is running right now, if any."""
-        return self._held
+        return self._held.work if self._held is not None else None
 
     def rebind(self, claimer: WorkClaimer) -> None:
         """Point this loop at a new process identity after a re-announcement."""
@@ -297,8 +303,9 @@ class WorkLoop:
 
     async def _one_pass(self) -> float:
         """Claim once and run whatever came back. Returns how long to wait."""
+        claimer = self._claimer
         try:
-            claims, wait = await self._claimer.claim()
+            claims, wait = await claimer.claim()
         except MaivnHTTPError as exc:
             if _is_terminal(exc):
                 raise
@@ -311,16 +318,17 @@ class WorkLoop:
             self._emit('', 'idle', None)
             return wait
         for work in claims:
-            await self._perform(work)
+            await self._perform(work, claimer=claimer)
         # Work arrived, so ask again immediately: a busy trigger should not be
         # throttled by the idle pause.
         return 0.0
 
-    async def _perform(self, work: ClaimedWork) -> None:
-        """Run one claim here and report what happened, keeping the lease alive."""
-        self._held = work
+    async def _perform(self, work: ClaimedWork, *, claimer: WorkClaimer | None = None) -> None:
+        """Run and settle one claim under the process that acquired it."""
+        held = _HeldClaim(work, self._claimer if claimer is None else claimer)
+        self._held = held
         self._emit(work.fire_id, 'claimed', None)
-        keepalive = asyncio.ensure_future(self._keep_alive(work))
+        keepalive = asyncio.ensure_future(self._keep_alive(held))
         answer = ''
         reason = ''
         usage: dict[str, object] | None = None
@@ -344,15 +352,16 @@ class WorkLoop:
             await _stop(keepalive)
         self._held = None
         status: ReportStatus = 'failed' if settled == 'failed' else 'completed'
-        await self._report(work, status, output=answer, reason=reason, usage=usage)
+        await self._report(held, status, output=answer, reason=reason, usage=usage)
         self._emit(work.fire_id, settled, reason or None)
 
-    async def _keep_alive(self, work: ClaimedWork) -> None:
+    async def _keep_alive(self, held: _HeldClaim) -> None:
         """Say 'still working' until the run finishes or the claim is gone."""
+        work = held.work
         while True:
             await asyncio.sleep(self._keepalive)
             try:
-                await self._claimer.report(work, 'working')
+                await held.claimer.report(work, 'working')
             except ClaimLostError:
                 # Somebody else has it now. Stop extending; the report at the
                 # end will say the same thing and the run's own result is
@@ -371,16 +380,16 @@ class WorkLoop:
         waiting out its lease. Failing to say so is survivable; the lease
         expiring is exactly the backstop for it.
         """
-        work = self._held
-        if work is None:
+        held = self._held
+        if held is None:
             return
         self._held = None
-        await self._report(work, 'abandoned', reason='serving process stopped')
-        self._emit(work.fire_id, 'released', None)
+        await self._report(held, 'abandoned', reason='serving process stopped')
+        self._emit(held.work.fire_id, 'released', None)
 
     async def _report(
         self,
-        work: ClaimedWork,
+        held: _HeldClaim,
         status: ReportStatus,
         *,
         output: str = '',
@@ -388,10 +397,11 @@ class WorkLoop:
         usage: Mapping[str, object] | None = None,
     ) -> None:
         """Report one outcome, retrying transient failures with backoff."""
+        work = held.work
         delay = _INITIAL_RETRY_BACKOFF_SECONDS
         for attempt in range(1, _MAX_REPORT_ATTEMPTS + 1):
             try:
-                await self._claimer.report(
+                await held.claimer.report(
                     work,
                     status,
                     output=output,
@@ -400,7 +410,7 @@ class WorkLoop:
                 )
             # PERF203: catching inside the loop is what a retry IS; the cost of
             # a handler frame is irrelevant next to the network call it guards.
-            except ClaimLostError as exc:  # noqa: PERF203
+            except ClaimLostError as exc:
                 self._emit(work.fire_id, 'released', _detail(exc))
                 return
             except (MaivnHTTPError, httpx.HTTPError) as exc:

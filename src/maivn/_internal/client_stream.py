@@ -11,7 +11,7 @@ import itertools
 import logging
 import time
 from collections.abc import Mapping
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from http import HTTPStatus
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast
@@ -50,6 +50,7 @@ from maivn._internal.private_placeholders import (
     resolve_private_placeholders_with_restorations,
 )
 from maivn._internal.reporting.context import get_current_reporter
+from maivn._internal.stream_delivery import StreamDelivery
 from maivn._internal.tool_authority import registration_safety_labels
 from maivn._internal.tool_files import intake_generated_file_outcome
 from maivn._internal.tool_runtime import HookFiring, LocalToolRuntime, collect_interrupt_value
@@ -147,112 +148,156 @@ def report_invoke_accepted(session_id: str) -> None:
         )
 
 
-async def stream_with_local_tools(  # noqa: C901, PLR0913, PLR0915 - coordinated lifecycle pump.
-    *,
-    events: AsyncIterator[StreamEvent],
-    tool_runtime: LocalToolRuntime,
-    tool_http: HttpJsonClient,
-    session_id: str,
-    private_publisher: PrivateArtifactsClient | None = None,
-    image_refs: Sequence[ArtifactRef] = (),
-) -> AsyncIterator[StreamEvent]:
-    """Pump transport/tool work independently from consumer-side event rendering."""
-    images = InvocationArtifactImages(
-        ordinary=ArtifactsClient(lambda: tool_http),
-        private=private_publisher,
-        session_id=session_id,
+def _local_started_event(event: StreamEvent, private_data_keys: Sequence[str]) -> StreamEvent:
+    """Project the start with any private-data custody markers."""
+    if not private_data_keys:
+        return event
+    enriched_payload = {
+        **event.payload,
+        'private_data_keys': list(private_data_keys),
+    }
+    enriched_data = {
+        **event.data,
+        'payload': enriched_payload,
+    }
+    return event.model_copy(
+        update={
+            'data': enriched_data,
+            'compat_payload': enriched_payload,
+        }
     )
-    images.register(image_refs)
-    pending_outcomes: list[asyncio.Task[ToolOutcomeVariant | None]] = []
-    pending_batches: list[asyncio.Task[None]] = []
-    seen_local_calls: dict[str, ToolCall] = {}
-    event_queue: asyncio.Queue[StreamEvent | Exception | None] = asyncio.Queue()
 
-    def local_completion_event(
-        start_event: StreamEvent,
-        outcome: ToolOutcomeVariant,
-    ) -> StreamEvent:
-        """Project actual local completion without exposing an unredacted result."""
-        start_payload = dict(start_event.payload)
-        tool_name = start_payload.get('tool_name')
-        outcome_payload = outcome.model_dump(mode='json', exclude_none=True)
-        outcome_payload.pop('result', None)
-        completion_payload: dict[str, object] = {
-            **start_payload,
-            'stage': 'tool_complete' if outcome.status == 'ok' else 'tool_error',
-            'outcome': outcome_payload,
+
+def _local_completion_event(
+    start_event: StreamEvent,
+    outcome: ToolOutcomeVariant,
+) -> StreamEvent:
+    """Project actual local completion without exposing an unredacted result."""
+    start_payload = dict(start_event.payload)
+    tool_name = start_payload.get('tool_name')
+    outcome_payload = outcome.model_dump(mode='json', exclude_none=True)
+    outcome_payload.pop('result', None)
+    completion_payload: dict[str, object] = {
+        **start_payload,
+        'stage': 'tool_complete' if outcome.status == 'ok' else 'tool_error',
+        'outcome': outcome_payload,
+    }
+    completion_payload.pop('tool_call', None)
+    completion_data = dict(start_event.data)
+    completion_type = 'system_tool_complete' if outcome.status == 'ok' else 'system_tool_error'
+    completion_data.update(
+        {
+            'event_id': f'{completion_data.get("event_id", outcome.call_id)}:local',
+            'type': completion_type,
+            'ts': datetime.now(UTC).isoformat(),
+            'payload': completion_payload,
         }
-        completion_payload.pop('tool_call', None)
-        completion_data = dict(start_event.data)
-        completion_type = 'system_tool_complete' if outcome.status == 'ok' else 'system_tool_error'
-        completion_data.update(
-            {
-                'event_id': f'{completion_data.get("event_id", outcome.call_id)}:local',
-                'type': completion_type,
-                'ts': datetime.now(timezone.utc).isoformat(),
-                'payload': completion_payload,
-            }
-        )
-        if isinstance(tool_name, str):
-            completion_payload['tool_name'] = tool_name
-        return StreamEvent(
-            position=start_event.position,
-            event_type=completion_type,
-            data=completion_data,
-        )
+    )
+    if isinstance(tool_name, str):
+        completion_payload['tool_name'] = tool_name
+    return StreamEvent(
+        position=start_event.position,
+        event_type=completion_type,
+        data=completion_data,
+    )
 
-    def local_hook_event(
-        start_event: StreamEvent,
-        firing: HookFiring,
+
+def _local_hook_event(
+    start_event: StreamEvent,
+    firing: HookFiring,
+    *,
+    card_id: str | None,
+    ordinal: int,
+) -> StreamEvent:
+    """Project one developer hook firing onto the run's own event stream.
+
+    Hooks run in this process, so nothing on the wire ever describes them.
+    Without this projection a run that fired six callbacks is indis-
+    tinguishable from one that registered none - which is exactly what the
+    tool-execution-hooks demo reported. Names and outcome only; the payload
+    the callback received stays in the developer's process.
+    """
+    hook_payload: dict[str, object] = {
+        'name': firing.name,
+        'stage': firing.stage,
+        'status': firing.status,
+        'source': firing.source,
+        'target_type': firing.target_type,
+        # A tool firing has to name the same card the tool event creates,
+        # or a UI looks up a card that does not exist. Scope firings key on
+        # their own display name.
+        'target_id': card_id if firing.target_type == 'tool' else firing.target_name,
+        'target_name': firing.target_name,
+        'error': firing.error,
+        'elapsed_ms': firing.elapsed_ms,
+    }
+    hook_data = dict(start_event.data)
+    hook_data.update(
+        {
+            'event_id': f'{hook_data.get("event_id", card_id)}:hook:{ordinal}',
+            'type': 'hook_fired',
+            'payload': hook_payload,
+        }
+    )
+    return StreamEvent(
+        position=start_event.position,
+        event_type='hook_fired',
+        data=hook_data,
+    )
+
+
+class _LocalToolCalls:
+    """Resolve SDK-local tool starts and submit their outcomes for one invocation."""
+
+    def __init__(
+        self,
         *,
-        card_id: str | None,
-        ordinal: int,
-    ) -> StreamEvent:
-        """Project one developer hook firing onto the run's own event stream.
+        tool_runtime: LocalToolRuntime,
+        http: HttpJsonClient,
+        session_id: str,
+        private_publisher: PrivateArtifactsClient | None,
+        images: InvocationArtifactImages,
+    ) -> None:
+        self._tool_runtime = tool_runtime
+        self._http = http
+        self._session_id = session_id
+        self._private_publisher = private_publisher
+        self._images = images
+        self._seen: dict[str, ToolCall] = {}
 
-        Hooks run in this process, so nothing on the wire ever describes them.
-        Without this projection a run that fired six callbacks is indis-
-        tinguishable from one that registered none - which is exactly what the
-        tool-execution-hooks demo reported. Names and outcome only; the payload
-        the callback received stays in the developer's process.
-        """
-        hook_payload: dict[str, object] = {
-            'name': firing.name,
-            'stage': firing.stage,
-            'status': firing.status,
-            'source': firing.source,
-            'target_type': firing.target_type,
-            # A tool firing has to name the same card the tool event creates,
-            # or a UI looks up a card that does not exist. Scope firings key on
-            # their own display name.
-            'target_id': card_id if firing.target_type == 'tool' else firing.target_name,
-            'target_name': firing.target_name,
-            'error': firing.error,
-            'elapsed_ms': firing.elapsed_ms,
-        }
-        hook_data = dict(start_event.data)
-        hook_data.update(
-            {
-                'event_id': f'{hook_data.get("event_id", card_id)}:hook:{ordinal}',
-                'type': 'hook_fired',
-                'payload': hook_payload,
-            }
-        )
-        return StreamEvent(
-            position=start_event.position,
-            event_type='hook_fired',
-            data=hook_data,
-        )
+    def is_replay(self, event: StreamEvent) -> bool:
+        """Reserve a local call identity or recognize a duplicate delivery."""
+        raw_call = event.payload.get('tool_call')
+        if not isinstance(raw_call, Mapping):
+            return False
+        call = ToolCall.model_validate(raw_call)
+        if call.spec_ref.namespace != 'sdk' or self._tool_runtime.is_deferred_call(call):
+            return False
+        previous = self._seen.get(call.call_id)
+        if previous is not None:
+            if previous != call:
+                message = 'Conflicting SDK tool call identity'
+                raise ValueError(message)
+            return True
+        # Reserve before scheduling, including while the first delivery is still
+        # executing or uploading. New call IDs remain independent operations.
+        self._seen[call.call_id] = call
+        return False
 
-    async def execute_local_tool(event: StreamEvent) -> ToolOutcomeVariant | None:
+    async def execute(
+        self,
+        event: StreamEvent,
+        emit: Callable[[StreamEvent], None],
+    ) -> ToolOutcomeVariant | None:
+        """Run one local tool and emit its callbacks and completion in order."""
         started = False
         completed_call: ToolCall | None = None
         card_id = tool_card_id(event.payload)
         hook_ordinal = itertools.count()
 
         def report_hook(firing: HookFiring) -> None:
-            event_queue.put_nowait(
-                local_hook_event(
+            emit(
+                _local_hook_event(
                     event,
                     firing,
                     card_id=card_id,
@@ -263,26 +308,10 @@ async def stream_with_local_tools(  # noqa: C901, PLR0913, PLR0915 - coordinated
         def report_started(tool_call: object) -> None:
             nonlocal started
             started = True
-            private_data_keys = tool_runtime.private_data_keys_for_call(cast('ToolCall', tool_call))
-            if not private_data_keys:
-                event_queue.put_nowait(event)
-                return
-            enriched_payload = {
-                **event.payload,
-                'private_data_keys': list(private_data_keys),
-            }
-            enriched_data = {
-                **event.data,
-                'payload': enriched_payload,
-            }
-            event_queue.put_nowait(
-                event.model_copy(
-                    update={
-                        'data': enriched_data,
-                        'compat_payload': enriched_payload,
-                    }
-                )
+            private_data_keys = self._tool_runtime.private_data_keys_for_call(
+                cast('ToolCall', tool_call)
             )
+            emit(_local_started_event(event, private_data_keys))
 
         def report_completed(
             tool_call: object,
@@ -291,7 +320,7 @@ async def stream_with_local_tools(  # noqa: C901, PLR0913, PLR0915 - coordinated
             nonlocal completed_call
             completed_call = cast('ToolCall', tool_call)
             if not started:
-                event_queue.put_nowait(event)
+                emit(event)
 
         raw_tool_call = event.payload.get('tool_call')
         tool_call_id = (
@@ -312,11 +341,11 @@ async def stream_with_local_tools(  # noqa: C901, PLR0913, PLR0915 - coordinated
                     'maivn.tool.call.id': (tool_call_id if isinstance(tool_call_id, str) else None),
                 },
             ),
-            images.activate(),
+            self._images.activate(),
         ):
-            tool_session = current_tool_session.set(session_id)
+            tool_session = current_tool_session.set(self._session_id)
             try:
-                outcome = await tool_runtime.outcome_for_event(
+                outcome = await self._tool_runtime.outcome_for_event(
                     event,
                     on_started=report_started,
                     on_completed=report_completed,
@@ -325,24 +354,25 @@ async def stream_with_local_tools(  # noqa: C901, PLR0913, PLR0915 - coordinated
             finally:
                 current_tool_session.reset(tool_session)
         if outcome is None:
-            event_queue.put_nowait(event)
+            emit(event)
             return None
         if completed_call is not None:
             outcome = await intake_generated_file_outcome(
-                session_id=session_id,
+                session_id=self._session_id,
                 tool_call=completed_call,
-                tool=tool_runtime.metadata_for_call(completed_call),
-                private_data_keys=tool_runtime.private_data_keys_for_call(completed_call),
-                local_sources=tool_runtime.take_generated_file_sources(completed_call),
+                tool=self._tool_runtime.metadata_for_call(completed_call),
+                private_data_keys=self._tool_runtime.private_data_keys_for_call(completed_call),
+                local_sources=self._tool_runtime.take_generated_file_sources(completed_call),
                 outcome=outcome,
-                http=tool_http,
-                private_publisher=private_publisher,
+                http=self._http,
+                private_publisher=self._private_publisher,
             )
-        images.register(outcome.artifact_refs or ())
-        event_queue.put_nowait(local_completion_event(event, outcome))
+        self._images.register(outcome.artifact_refs or ())
+        emit(_local_completion_event(event, outcome))
         return outcome
 
-    async def submit_batch(tasks: Sequence[asyncio.Task[ToolOutcomeVariant | None]]) -> None:
+    async def submit(self, tasks: Sequence[asyncio.Task[ToolOutcomeVariant | None]]) -> None:
+        """Submit resolved outcomes for a transport-delivered tool layer."""
         started = time.perf_counter()
         resolved = await asyncio.gather(*tasks)
         outcomes = [outcome for outcome in resolved if outcome is not None]
@@ -354,8 +384,8 @@ async def stream_with_local_tools(  # noqa: C901, PLR0913, PLR0915 - coordinated
             )
             return
         try:
-            await tool_http.post(
-                TOOL_RESULT_BATCH_PATH.format(session_id=session_id),
+            await self._http.post(
+                TOOL_RESULT_BATCH_PATH.format(session_id=self._session_id),
                 {
                     'outcomes': [
                         outcome.model_dump(mode='json', exclude_none=True) for outcome in outcomes
@@ -372,7 +402,7 @@ async def stream_with_local_tools(  # noqa: C901, PLR0913, PLR0915 - coordinated
                 'SDK tool result arrived after the run stopped waiting for it and was '
                 'discarded: session_id=%s code=%s outcome_count=%d. The tool likely '
                 'outran tool_execution_timeout; the run continues without it.',
-                session_id,
+                self._session_id,
                 exc.code,
                 len(outcomes),
             )
@@ -380,76 +410,174 @@ async def stream_with_local_tools(  # noqa: C901, PLR0913, PLR0915 - coordinated
         logger.debug(
             'Submitted SDK tool result batch: session_id=%s task_count=%d '
             'outcome_count=%d duration_ms=%d',
-            session_id,
+            self._session_id,
             len(tasks),
             len(outcomes),
             round((time.perf_counter() - started) * 1000),
         )
+
+
+async def stream_with_local_tools(  # noqa: C901, PLR0913, PLR0915 - coordinated lifecycle pump.
+    *,
+    events: AsyncIterator[StreamEvent],
+    tool_runtime: LocalToolRuntime,
+    tool_http: HttpJsonClient,
+    session_id: str,
+    private_publisher: PrivateArtifactsClient | None = None,
+    image_refs: Sequence[ArtifactRef] = (),
+) -> AsyncIterator[StreamEvent]:
+    """Pump transport and local tools independently of event rendering.
+
+    Delivery keeps up to 4,096 pending events or an estimated 8 MiB per
+    stream. On overflow, it yields the queued prefix and raises a
+    MaivnSDKError with error_code='stream_buffer_capacity_exceeded'.
+    Tool layers already read from the transport finish submitting separately.
+    """
+    images = InvocationArtifactImages(
+        ordinary=ArtifactsClient(lambda: tool_http),
+        private=private_publisher,
+        session_id=session_id,
+    )
+    images.register(image_refs)
+    tools = _LocalToolCalls(
+        tool_runtime=tool_runtime,
+        http=tool_http,
+        session_id=session_id,
+        private_publisher=private_publisher,
+        images=images,
+    )
+    pending_outcomes: list[asyncio.Task[ToolOutcomeVariant | None]] = []
+    active_outcomes: set[asyncio.Task[ToolOutcomeVariant | None]] = set()
+    pending_batches: set[asyncio.Task[None]] = set()
+    delivery = StreamDelivery()
+    transport_reader: asyncio.Task[None] | None = None
+    reader_started = False
+    reader_closing = False
+    reader_cancelled_for_capacity = False
+    closing = False
+
+    def fail_delivery(failure: BaseException) -> None:
+        if not closing:
+            delivery.fail(failure)
+
+    def queue_event(event: StreamEvent) -> None:
+        nonlocal reader_cancelled_for_capacity
+        if delivery.overflowed or delivery.offer(event):
+            return
+        # A local callback can fill the buffer while the transport is waiting
+        # for the next frame. Interrupt only the read, never the tool batch.
+        if (
+            transport_reader is not None
+            and not reader_closing
+            and transport_reader is not asyncio.current_task()
+        ):
+            reader_cancelled_for_capacity = transport_reader.cancel()
+
+    def settle_batch(task: asyncio.Task[None]) -> None:
+        pending_batches.discard(task)
+        try:
+            failure = task.exception()
+        except asyncio.CancelledError as exc:
+            failure = exc
+        if failure is not None:
+            fail_delivery(failure)
 
     def flush_layer() -> None:
         if not pending_outcomes:
             return
         layer = tuple(pending_outcomes)
         pending_outcomes.clear()
-        pending_batches.append(asyncio.create_task(submit_batch(layer)))
+        batch = asyncio.create_task(tools.submit(layer))
+        pending_batches.add(batch)
+        batch.add_done_callback(settle_batch)
 
-    def is_replayed_local_call(event: StreamEvent) -> bool:
-        raw_call = event.payload.get('tool_call')
-        if not isinstance(raw_call, Mapping):
-            return False
-        call = ToolCall.model_validate(raw_call)
-        if call.spec_ref.namespace != 'sdk' or tool_runtime.is_deferred_call(call):
-            return False
-        previous = seen_local_calls.get(call.call_id)
-        if previous is not None:
-            if previous != call:
-                message = 'Conflicting SDK tool call identity'
-                raise ValueError(message)
-            return True
-        # Reserve before scheduling, including while the first delivery is still
-        # executing or uploading. New call IDs remain independent operations.
-        seen_local_calls[call.call_id] = call
-        return False
+    async def close_transport() -> None:
+        try:
+            await close_async_iterator(events)
+        except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - preserve the first failure.
+            fail_delivery(exc)
+
+    async def read_events() -> None:
+        async for event in events:
+            if closing or delivery.overflowed:
+                break
+            images.observe(event)
+            if event.event_type == 'system_tool_start':
+                if not tools.is_replay(event):
+                    task = asyncio.create_task(tools.execute(event, queue_event))
+                    pending_outcomes.append(task)
+                    active_outcomes.add(task)
+                    task.add_done_callback(active_outcomes.discard)
+                # Do not schedule local starts ahead of a layer marker that
+                # already arrived in the same transport read.
+                continue
+            if event.event_type == 'system_tool_chunk' and event.payload.get('phase') == 'started':
+                flush_layer()
+            queue_event(event)
+            if delivery.overflowed:
+                break
+            if delivery.needs_reader_turn():
+                await asyncio.sleep(0)
+
+    async def read_transport() -> None:
+        nonlocal reader_started, reader_closing
+        reader_started = True
+        try:
+            try:
+                await read_events()
+            except asyncio.CancelledError as exc:
+                fail_delivery(exc)
+                if not reader_cancelled_for_capacity:
+                    raise
+            except Exception as exc:  # noqa: BLE001 - preserve read failures.
+                fail_delivery(exc)
+            if not closing:
+                flush_layer()
+        finally:
+            reader_closing = True
+            # The iterator can hold context-local resources across a yield.
+            await close_transport()
+
+    async def cancel_pending_tools() -> None:
+        remaining = {*active_outcomes, *pending_outcomes, *pending_batches}
+        for task in remaining:
+            if not task.done():
+                task.cancel()
+        if remaining:
+            await asyncio.gather(*remaining, return_exceptions=True)
 
     async def produce_events() -> None:
+        nonlocal transport_reader
         try:
             async with tool_http:
+                reader = transport_reader = asyncio.create_task(read_transport())
                 try:
-                    async for event in events:
-                        images.observe(event)
-                        if event.event_type == 'system_tool_start':
-                            if is_replayed_local_call(event):
-                                continue
-                            pending_outcomes.append(asyncio.create_task(execute_local_tool(event)))
-                        elif (
-                            event.event_type == 'system_tool_chunk'
-                            and event.payload.get('phase') == 'started'
-                        ):
-                            flush_layer()
-                        if event.event_type != 'system_tool_start':
-                            event_queue.put_nowait(event)
-                finally:
-                    flush_layer()
+                    await asyncio.shield(reader)
                     if pending_batches:
-                        await asyncio.gather(*pending_batches)
-        except Exception as exc:  # noqa: BLE001 - preserve stream transport failures.
-            event_queue.put_nowait(exc)
+                        await asyncio.gather(*pending_batches, return_exceptions=True)
+                finally:
+                    transport_reader = None
+                    if not (reader.done() or reader_cancelled_for_capacity or reader_closing):
+                        reader.cancel()
+                    try:
+                        await cancel_pending_tools()
+                    finally:
+                        await asyncio.gather(reader, return_exceptions=True)
+        except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - forward producer failures.
+            fail_delivery(exc)
         finally:
             try:
-                await close_async_iterator(events)
+                if not reader_started:
+                    await close_transport()
             finally:
-                event_queue.put_nowait(None)
+                delivery.finish()
 
     producer = asyncio.create_task(produce_events())
     try:
-        while True:
-            queued = await event_queue.get()
-            if queued is None:
-                break
-            if isinstance(queued, Exception):
-                raise queued
+        while (queued := await delivery.receive()) is not None:
             yield queued
     finally:
+        closing = True
         if not producer.done():
             producer.cancel()
         await asyncio.gather(producer, return_exceptions=True)

@@ -5,14 +5,16 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
+from zoneinfo import ZoneInfo
 
 import pytest
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Iterator
 
+from maivn._internal.compat import scheduling
 from maivn._internal.compat.scheduling import (
     AtSchedule,
     CronInvocationBuilder,
@@ -44,13 +46,13 @@ def _wait_for(predicate: Callable[[], bool], *, timeout: float = 1.0) -> bool:
 
 def test_cron_schedule_honors_the_expression_cadence() -> None:
     """A five-minute cron expression advances on five-minute boundaries."""
-    schedule = CronSchedule('*/5 * * * *', tz=timezone.utc)
-    after = datetime(2026, 7, 22, 21, 51, 30, tzinfo=timezone.utc)
+    schedule = CronSchedule('*/5 * * * *', tz=UTC)
+    after = datetime(2026, 7, 22, 21, 51, 30, tzinfo=UTC)
 
     assert schedule.upcoming(3, after=after) == [
-        datetime(2026, 7, 22, 21, 55, tzinfo=timezone.utc),
-        datetime(2026, 7, 22, 22, 0, tzinfo=timezone.utc),
-        datetime(2026, 7, 22, 22, 5, tzinfo=timezone.utc),
+        datetime(2026, 7, 22, 21, 55, tzinfo=UTC),
+        datetime(2026, 7, 22, 22, 0, tzinfo=UTC),
+        datetime(2026, 7, 22, 22, 5, tzinfo=UTC),
     ]
 
 
@@ -58,6 +60,59 @@ def test_cron_schedule_rejects_invalid_expressions() -> None:
     """Invalid cron expressions fail at configuration time."""
     with pytest.raises(ValueError, match='Invalid cron expression'):
         CronSchedule('not a cron expression')
+
+
+def test_fixed_interval_keeps_elapsed_time_through_daylight_saving_gap() -> None:
+    """An hourly schedule advances one real hour through the missing wall time."""
+    start = datetime(2026, 3, 8, 1, 30, tzinfo=ZoneInfo('America/Chicago'))
+    schedule = IntervalSchedule(timedelta(hours=1), start=start, tz='America/Chicago')
+
+    assert schedule.upcoming(2, after=start) == [
+        datetime(2026, 3, 8, 3, 30, tzinfo=start.tzinfo),
+        datetime(2026, 3, 8, 4, 30, tzinfo=start.tzinfo),
+    ]
+
+
+def test_one_shot_distinguishes_repeated_wall_times() -> None:
+    """A one-shot in the later repeated hour is still ahead of the earlier one."""
+    earlier = datetime(2026, 11, 1, 1, 30, tzinfo=ZoneInfo('America/Chicago'))
+    later = earlier.replace(fold=1)
+    schedule = AtSchedule(later, tz='America/Chicago')
+
+    due = schedule.next_after(earlier)
+    assert due is not None
+    assert due.astimezone(UTC) == later.astimezone(UTC)
+    assert schedule.next_after(later) is None
+
+
+def test_stop_during_registration_prevents_late_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stop while registering a job must prevent any later worker launch."""
+    registered = threading.Event()
+    resume_start = threading.Event()
+
+    def hold_registration(_job: ScheduledJob) -> None:
+        registered.set()
+        _ = resume_start.wait(3.0)
+
+    monkeypatch.setattr(scheduling, 'register_job', hold_registration)
+    job = ScheduledJob(
+        name='stop-during-registration',
+        schedule=AtSchedule(datetime.now(UTC) + timedelta(days=1)),
+        runner=lambda _record: None,
+    )
+    starter = threading.Thread(target=job.start)
+    starter.start()
+    try:
+        assert registered.wait(2.0)
+        job.stop(timeout=1.0)
+    finally:
+        resume_start.set()
+        starter.join(timeout=2.0)
+    assert not starter.is_alive()
+    assert job.is_done
+    assert job._worker is None  # noqa: SLF001 # pyright: ignore[reportPrivateUsage]
 
 
 def test_jitter_spec_rejects_invalid_bounds_and_alignment() -> None:
@@ -104,7 +159,7 @@ def test_jitter_sample_aligns_to_configured_grid() -> None:
 def test_scheduled_job_fires_automatically_when_due() -> None:
     """A started job executes at its scheduled time without a manual trigger."""
     fired = threading.Event()
-    scheduled_at = datetime.now(timezone.utc) + timedelta(milliseconds=50)
+    scheduled_at = datetime.now(UTC) + timedelta(milliseconds=50)
 
     def runner(_record: RunRecord) -> str:
         return 'automatic'
@@ -133,7 +188,7 @@ def test_scheduled_job_keeps_worker_alive_for_far_future_run() -> None:
     """A long wait is chunked so platform timeout limits do not kill the worker."""
     job = ScheduledJob(
         name='far-future',
-        schedule=AtSchedule(datetime(2099, 1, 1, tzinfo=timezone.utc)),
+        schedule=AtSchedule(datetime(2099, 1, 1, tzinfo=UTC)),
         runner=lambda _record: None,
     )
 
@@ -166,7 +221,7 @@ def test_cron_builder_applies_jitter_and_retries_before_success() -> None:
     scope = FlakyScope()
     job = CronInvocationBuilder(
         scope,
-        AtSchedule(datetime.now(timezone.utc) + timedelta(milliseconds=100)),
+        AtSchedule(datetime.now(UTC) + timedelta(milliseconds=100)),
         jitter=JitterSpec(
             min=timedelta(milliseconds=20),
             max=timedelta(milliseconds=20),
@@ -204,7 +259,7 @@ def test_cron_builder_awaits_async_scope_method() -> None:
 
     job = CronInvocationBuilder(
         AsyncScope(),
-        AtSchedule(datetime.now(timezone.utc) + timedelta(milliseconds=100)),
+        AtSchedule(datetime.now(UTC) + timedelta(milliseconds=100)),
         max_runs=1,
     ).ainvoke()
 
@@ -230,7 +285,7 @@ def test_cron_builder_consumes_sync_stream() -> None:
 
     job = CronInvocationBuilder(
         StreamScope(),
-        AtSchedule(datetime.now(timezone.utc) + timedelta(milliseconds=100)),
+        AtSchedule(datetime.now(UTC) + timedelta(milliseconds=100)),
         max_runs=1,
     ).stream()
 
@@ -258,7 +313,7 @@ def test_cron_builder_consumes_async_stream() -> None:
 
     job = CronInvocationBuilder(
         AsyncStreamScope(),
-        AtSchedule(datetime.now(timezone.utc) + timedelta(milliseconds=100)),
+        AtSchedule(datetime.now(UTC) + timedelta(milliseconds=100)),
         max_runs=1,
     ).astream()
 
@@ -275,7 +330,7 @@ def test_cron_builder_consumes_async_stream() -> None:
 
 def test_scheduled_job_observers_counters_and_next_runs() -> None:
     """Callbacks observe fire/result records in v1 order and counters increment."""
-    start = datetime(2099, 1, 1, tzinfo=timezone.utc)
+    start = datetime(2099, 1, 1, tzinfo=UTC)
     seen: list[tuple[str, str, timedelta | None]] = []
 
     def runner(record: RunRecord) -> dict[str, object]:
@@ -397,7 +452,7 @@ def test_due_fires_skip_when_a_slow_run_occupies_the_only_slot() -> None:
         name='due-overlap-skip',
         schedule=IntervalSchedule(
             timedelta(milliseconds=20),
-            start=datetime.now(timezone.utc) + timedelta(milliseconds=20),
+            start=datetime.now(UTC) + timedelta(milliseconds=20),
         ),
         runner=runner,
         max_runs=2,
@@ -422,7 +477,7 @@ def test_fire_callback_can_stop_its_own_schedule_without_deadlock() -> None:
     returned = threading.Event()
     job = ScheduledJob(
         name='callback-stop',
-        schedule=AtSchedule(datetime.now(timezone.utc) + timedelta(milliseconds=50)),
+        schedule=AtSchedule(datetime.now(UTC) + timedelta(milliseconds=50)),
         runner=lambda _record: 'completed',
     )
 
@@ -456,7 +511,7 @@ def test_manual_triggers_respect_overlap_capacity() -> None:
 
     job = ScheduledJob(
         name='manual-overlap-capacity',
-        schedule=AtSchedule(datetime(2099, 1, 1, tzinfo=timezone.utc)),
+        schedule=AtSchedule(datetime(2099, 1, 1, tzinfo=UTC)),
         runner=runner,
         overlap_policy='skip',
         max_overlap=1,
@@ -492,7 +547,7 @@ def test_queued_fires_start_in_arrival_order_after_the_active_run() -> None:
 
     job = ScheduledJob(
         name='queued-overlap',
-        schedule=AtSchedule(datetime(2099, 1, 1, tzinfo=timezone.utc)),
+        schedule=AtSchedule(datetime(2099, 1, 1, tzinfo=UTC)),
         runner=runner,
         overlap_policy='queue',
         max_overlap=1,
@@ -523,15 +578,15 @@ def test_queued_fires_start_in_arrival_order_after_the_active_run() -> None:
 def test_builder_applies_start_window_and_misfire_policy_at_runtime() -> None:
     """The builder passes its runtime timing options through to the job."""
     calls: list[datetime] = []
-    start_at = datetime.now(timezone.utc) + timedelta(milliseconds=120)
+    start_at = datetime.now(UTC) + timedelta(milliseconds=120)
 
     class Scope:
         def invoke(self) -> None:
-            calls.append(datetime.now(timezone.utc))
+            calls.append(datetime.now(UTC))
 
     job = CronInvocationBuilder(
         Scope(),
-        IntervalSchedule(timedelta(milliseconds=20), start=datetime.now(timezone.utc)),
+        IntervalSchedule(timedelta(milliseconds=20), start=datetime.now(UTC)),
         start_at=start_at,
         misfire='skip',
         max_runs=1,
@@ -550,7 +605,7 @@ def test_builder_applies_misfire_policy_to_one_expired_tick(policy: MisfirePolic
     calls: list[None] = []
 
     class LateOnceSchedule(Schedule):
-        tz = timezone.utc
+        tz = UTC
 
         def __init__(self) -> None:
             self._returned_late_fire = False
@@ -560,7 +615,7 @@ def test_builder_applies_misfire_policy_to_one_expired_tick(policy: MisfirePolic
             if self._returned_late_fire:
                 return None
             self._returned_late_fire = True
-            return datetime.now(timezone.utc) - timedelta(seconds=_MISFIRE_GRACE_SECONDS + 1)
+            return datetime.now(UTC) - timedelta(seconds=_MISFIRE_GRACE_SECONDS + 1)
 
     class Scope:
         def invoke(self) -> None:
@@ -600,7 +655,7 @@ def test_stop_preserves_or_cancels_admitted_queue_according_to_drain(*, drain: b
 
     job = ScheduledJob(
         name='stop-admitted-queue',
-        schedule=AtSchedule(datetime(2099, 1, 1, tzinfo=timezone.utc)),
+        schedule=AtSchedule(datetime(2099, 1, 1, tzinfo=UTC)),
         runner=runner,
         overlap_policy='queue',
         max_overlap=1,
@@ -665,7 +720,7 @@ def test_replace_requests_cooperative_cancellation_without_concurrent_execution(
 
     job = ScheduledJob(
         name='cooperative-replacement',
-        schedule=AtSchedule(datetime(2099, 1, 1, tzinfo=timezone.utc)),
+        schedule=AtSchedule(datetime(2099, 1, 1, tzinfo=UTC)),
         runner=runner,
         overlap_policy='replace',
         max_overlap=1,

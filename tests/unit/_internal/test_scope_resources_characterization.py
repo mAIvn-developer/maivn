@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+from concurrent.futures import ThreadPoolExecutor
 from http import HTTPStatus
+from threading import Event
 from typing import TYPE_CHECKING, Any, cast
 
 import httpx
@@ -13,6 +15,9 @@ import pytest
 from pydantic import AnyUrl
 
 from maivn import Agent, Client, ClientConfig, ResourceRegistrationError, Swarm
+from maivn._internal.api.async_stream import owning_tool_loop, run_blocking
+from maivn._internal.resources import ResourceRecord
+from maivn._internal.scope.resource_binding import aregister_scope_resources_once
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -216,6 +221,39 @@ def test_unbound_resource_uploads_without_binding_and_registers_once(tmp_path: P
     ]
 
 
+def test_sync_tool_can_register_files_while_it_occupies_the_last_worker(tmp_path: Path) -> None:
+    """Nested registration must never need the worker that is waiting on it."""
+    source = tmp_path / 'notes.txt'
+    source.write_bytes(b'notes')
+    server = _Server()
+
+    async def register() -> None:
+        for agent in (
+            Agent(name='empty', client=server.client()),
+            Agent(
+                name='inline',
+                client=server.client(),
+                resources=[{'text_content': 'hi', 'name': 'greeting', 'mime_type': 'text/plain'}],
+            ),
+            Agent(
+                name='file',
+                client=server.client(),
+                resources=[{'file': source, 'name': 'notes.txt', 'mime_type': 'text/plain'}],
+            ),
+        ):
+            await aregister_scope_resources_once(
+                agent, scope_name='holder', scope_binding_type='agent'
+            )
+
+    async def exercise() -> None:
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=1))
+        with owning_tool_loop():
+            await asyncio.to_thread(run_blocking, lambda: asyncio.wait_for(register(), timeout=3))
+
+    asyncio.run(exercise())
+    assert [path for path, _ in server.calls] == ['/v1/resources', '/v1/resources']
+
+
 def test_upload_failure_is_wrapped_with_the_resource_and_scope_names() -> None:
     """A transport failure during upload becomes a ResourceRegistrationError naming both."""
     server = _Server(upload_status=HTTPStatus.SERVICE_UNAVAILABLE)
@@ -238,3 +276,107 @@ def test_upload_failure_is_wrapped_with_the_resource_and_scope_names() -> None:
     assert str(raised.value) == "failed to register resource 'notes.txt' for swarm 'team'"
     assert raised.value.__cause__ is not None
     assert [path for path, _body in server.calls] == ['/v1/resources']
+
+
+def test_registration_shares_one_upload_and_bind_across_loops(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two loops using the same scope share exactly one upload and bind."""
+    client = _Server().client()
+    agent = Agent(
+        name='holder',
+        client=client,
+        resources=[
+            {
+                'text_content': 'fixture',
+                'name': 'notes.txt',
+                'mime_type': 'text/plain',
+                'binding_type': 'agent',
+            }
+        ],
+    )
+    started = Event()
+    release = Event()
+    follower_ready = Event()
+    requests: list[str] = []
+    record = ResourceRecord.model_validate(_resource_record())
+
+    async def upload(*_args: object, **_kwargs: object) -> ResourceRecord:
+        requests.append('upload')
+        started.set()
+        assert await asyncio.to_thread(release.wait, 3)
+        return record
+
+    async def bind(*_args: object, **_kwargs: object) -> ResourceRecord:
+        requests.append('bind')
+        return record
+
+    monkeypatch.setattr(client.resources, 'aupload', upload)
+    monkeypatch.setattr(client.resources, 'abind', bind)
+
+    async def register(*, follower: bool = False) -> None:
+        task = asyncio.create_task(
+            aregister_scope_resources_once(agent, scope_name='holder', scope_binding_type='agent')
+        )
+        if follower:
+            await asyncio.sleep(0)
+            follower_ready.set()
+        await task
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        owner = workers.submit(asyncio.run, register())
+        try:
+            assert started.wait(timeout=3)
+            follower = workers.submit(asyncio.run, register(follower=True))
+            assert follower_ready.wait(timeout=3)
+        finally:
+            release.set()
+        owner.result(timeout=3)
+        follower.result(timeout=3)
+
+    assert requests == ['upload', 'bind']
+
+
+def test_a_cancelled_registration_owner_allows_a_waiter_to_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An interrupted owner does not publish its cancellation to other callers."""
+    client = _Server().client()
+    agent = Agent(
+        name='holder',
+        client=client,
+        resources=[{'text_content': 'fixture', 'name': 'n', 'mime_type': 'text/plain'}],
+    )
+    record = ResourceRecord.model_validate(_resource_record())
+
+    async def exercise() -> None:
+        first_started = asyncio.Event()
+        requests = 0
+
+        async def upload(*_args: object, **_kwargs: object) -> ResourceRecord:
+            nonlocal requests
+            requests += 1
+            if requests == 1:
+                first_started.set()
+                await asyncio.Event().wait()
+            return record
+
+        monkeypatch.setattr(client.resources, 'aupload', upload)
+
+        async def register() -> None:
+            await aregister_scope_resources_once(
+                agent, scope_name='holder', scope_binding_type='agent'
+            )
+
+        owner = asyncio.create_task(register())
+        await asyncio.wait_for(first_started.wait(), timeout=3)
+        follower = asyncio.create_task(register())
+        await asyncio.sleep(0)
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        await asyncio.wait_for(follower, timeout=3)
+        await register()
+        assert requests == len(('interrupted', 'completed'))
+
+    asyncio.run(exercise())

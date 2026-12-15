@@ -86,10 +86,11 @@ class TriggerInvocationBuilder:
 
     def target(self, agent_id: str, *, version: int) -> TriggerInvocationBuilder:
         """Pin the trigger to one immutable deployed-agent version."""
-        self._agent_id = _nonblank(agent_id, field='agent_id')
-        if version < 1:
+        target = _nonblank(agent_id, field='agent_id')
+        if type(version) is not int or version < 1:
             message = 'trigger target version must be positive'
             raise ValueError(message)
+        self._agent_id = target
         self._agent_version = version
         return self
 
@@ -289,7 +290,7 @@ class TriggerInvocationBuilder:
         )
         raise ValueError(message)
 
-    def _registration_fields(self, messages: TriggerMessagesInput | None) -> JsonObject:
+    def _registration_fields(self, messages: list[str] | None) -> JsonObject:
         """Build the mutable registration fields shared by create, update, and declaration.
 
         ``messages`` is ``None`` only for a declaration, which describes a
@@ -319,7 +320,7 @@ class TriggerInvocationBuilder:
         if resolved is not None:
             fields['trigger_binding'] = {
                 'kind': 'template',
-                'messages': _template_messages(resolved),
+                'messages': list(resolved),
             }
         return fields
 

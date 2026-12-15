@@ -11,6 +11,7 @@ from maivn_contracts.tools import ErrorToolOutcome, OkToolOutcome, ToolCall
 from pydantic import BaseModel, Field
 
 from maivn import depends_on_interrupt, depends_on_private_data, depends_on_tool
+from maivn._internal import tool_runtime
 from maivn._internal.models import StreamEvent, ToolMetadata
 from maivn._internal.tool_runtime import LocalToolRuntime
 
@@ -585,3 +586,242 @@ def test_cancelled_serialized_call_holds_its_lane_until_the_worker_exits(
     assert still_running is True
     assert isinstance(read, OkToolOutcome)
     assert read.result == "read after ['write']"
+
+
+@pytest.mark.parametrize('repeat_fails', [False, True])
+def test_unselected_producer_cannot_settle_the_planned_dependency(*, repeat_fails: bool) -> None:
+    """A faster repeat cannot wake a consumer early or poison the planned result."""
+
+    async def scenario() -> None:
+        planned_started = asyncio.Event()
+        release_planned = asyncio.Event()
+
+        async def produce(value: str) -> str:
+            if value == 'planned':
+                planned_started.set()
+                await release_planned.wait()
+            elif repeat_fails:
+                message = 'unselected failure'
+                raise RuntimeError(message)
+            return value
+
+        @depends_on_tool(produce, arg_name='value')
+        async def consume(value: str) -> str:
+            return value
+
+        runtime = LocalToolRuntime(
+            [_tool('produce', produce), _tool('consume', consume)], private_data=None
+        )
+        planned = asyncio.create_task(
+            runtime.outcome_for_event(_start('produce', {'value': 'planned'}, call_id='first'))
+        )
+        await planned_started.wait()
+        duplicate = await runtime.outcome_for_event(
+            _start('produce', {'value': 'repeat'}, call_id='second')
+        )
+        assert isinstance(duplicate, ErrorToolOutcome if repeat_fails else OkToolOutcome)
+        dependent = asyncio.create_task(runtime.outcome_for_event(_start('consume')))
+        await asyncio.sleep(0)
+        assert not dependent.done()
+        release_planned.set()
+        await planned
+        outcome = await dependent
+        assert isinstance(outcome, OkToolOutcome)
+        assert outcome.result == 'planned'
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+
+
+def test_cancelled_dependency_producer_releases_ownership_to_retry() -> None:
+    """A retry gets a fresh readiness signal and can publish the replacement value."""
+
+    async def scenario() -> None:
+        first_started = asyncio.Event()
+        retry_started = asyncio.Event()
+        release_retry = asyncio.Event()
+
+        async def produce(value: str) -> str:
+            if value == 'cancel-me':
+                first_started.set()
+                await asyncio.Event().wait()
+            else:
+                retry_started.set()
+                await release_retry.wait()
+            return value
+
+        @depends_on_tool(produce, arg_name='value')
+        async def consume(value: str) -> str:
+            return value
+
+        runtime = LocalToolRuntime(
+            [_tool('produce', produce), _tool('consume', consume)], private_data=None
+        )
+        first = asyncio.create_task(
+            runtime.outcome_for_event(_start('produce', {'value': 'cancel-me'}, call_id='first'))
+        )
+        await first_started.wait()
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        retry = asyncio.create_task(
+            runtime.outcome_for_event(_start('produce', {'value': 'replacement'}, call_id='retry'))
+        )
+        await retry_started.wait()
+        dependent = asyncio.create_task(runtime.outcome_for_event(_start('consume')))
+        await asyncio.sleep(0)
+        assert not dependent.done()
+        release_retry.set()
+        await retry
+        outcome = await dependent
+        assert isinstance(outcome, OkToolOutcome)
+        assert outcome.result == 'replacement'
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+
+
+def test_waiting_dependencies_do_not_count_toward_target_concurrency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """More consumers than permits never prevent unrelated targets from starting."""
+    limit = 3
+    monkeypatch.setattr(tool_runtime, '_MAX_CONCURRENT_LOCAL_TOOL_TARGETS', limit)
+
+    async def scenario() -> None:
+        active = 0
+        peak = 0
+        producer_started = asyncio.Event()
+        saturated = asyncio.Event()
+        release = asyncio.Event()
+
+        async def target(value: str) -> str:
+            nonlocal active, peak
+            active += 1
+            peak = max(peak, active)
+            if active == limit:
+                saturated.set()
+            try:
+                await release.wait()
+                return value
+            finally:
+                active -= 1
+
+        async def produce() -> str:
+            producer_started.set()
+            return await target('planned')
+
+        @depends_on_tool(produce, arg_name='value')
+        async def consume(value: str) -> str:
+            return await target(value)
+
+        runtime = LocalToolRuntime(
+            [_tool('produce', produce), _tool('consume', consume), _tool('target', target)],
+            private_data=None,
+        )
+        producer = asyncio.create_task(runtime.outcome_for_event(_start('produce')))
+        await producer_started.wait()
+        consumers = [
+            asyncio.create_task(
+                runtime.outcome_for_event(_start('consume', call_id=f'consumer-{i}'))
+            )
+            for i in range(8)
+        ]
+        await asyncio.sleep(0)
+        independent = [
+            asyncio.create_task(
+                runtime.outcome_for_event(
+                    _start('target', {'value': 'other'}, call_id=f'target-{i}')
+                )
+            )
+            for i in range(7)
+        ]
+        await saturated.wait()
+        assert peak == limit
+        release.set()
+        outcomes = await asyncio.gather(producer, *consumers, *independent)
+        assert all(isinstance(outcome, OkToolOutcome) for outcome in outcomes)
+        assert peak == limit
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+
+
+def test_cancelled_sync_target_holds_its_capacity_until_the_worker_exits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An uncancellable worker keeps its permit while its caller is cancelling."""
+    monkeypatch.setattr(tool_runtime, '_MAX_CONCURRENT_LOCAL_TOOL_TARGETS', 1)
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+
+    def write() -> None:
+        started.set()
+        release.wait(5)
+        finished.set()
+
+    async def scenario() -> None:
+        reader_started = asyncio.Event()
+
+        async def read() -> str:
+            reader_started.set()
+            return 'finished'
+
+        runtime = LocalToolRuntime([_tool('write', write), _tool('read', read)], private_data=None)
+        writer = asyncio.create_task(runtime.outcome_for_event(_start('write')))
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            writer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await writer
+            assert not finished.is_set()
+            reader = asyncio.create_task(runtime.outcome_for_event(_start('read')))
+            await asyncio.sleep(0)
+            assert not reader_started.is_set()
+        finally:
+            release.set()
+        outcome = await reader
+        assert isinstance(outcome, OkToolOutcome)
+        assert outcome.result == 'finished'
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=5))
+
+
+def test_cancelled_serialized_target_waiting_for_capacity_never_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A serialized call that has not dispatched its target can cancel promptly."""
+    monkeypatch.setattr(tool_runtime, '_MAX_CONCURRENT_LOCAL_TOOL_TARGETS', 1)
+
+    async def scenario() -> None:
+        blocker_started = asyncio.Event()
+        release_blocker = asyncio.Event()
+        queued = asyncio.Event()
+        edits: list[str] = []
+
+        async def block() -> None:
+            blocker_started.set()
+            await release_blocker.wait()
+
+        def edit() -> None:
+            edits.append('executed')
+
+        runtime = LocalToolRuntime(
+            [_tool('block', block), _tool('edit', edit, metadata={'serialize_calls': True})],
+            private_data=None,
+        )
+        blocker = asyncio.create_task(runtime.outcome_for_event(_start('block')))
+        try:
+            await blocker_started.wait()
+            waiting = asyncio.create_task(
+                runtime.outcome_for_event(_start('edit'), on_started=lambda _call: queued.set())
+            )
+            await queued.wait()
+            await asyncio.sleep(0)
+            waiting.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiting
+        finally:
+            release_blocker.set()
+            await blocker
+        assert edits == []
+
+    asyncio.run(asyncio.wait_for(scenario(), timeout=5))

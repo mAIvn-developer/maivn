@@ -11,6 +11,7 @@ import json
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from http import HTTPStatus
+from threading import Lock
 from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
 from urllib.parse import quote
 
@@ -37,9 +38,7 @@ from maivn._internal.transport.leases import lease_transport
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Mapping
     from types import TracebackType
-    from typing import BinaryIO
-
-    from typing_extensions import Self
+    from typing import BinaryIO, Self
 
 JsonObject: TypeAlias = dict[str, Any]
 JsonValue: TypeAlias = JsonObject | list[Any] | str | int | float | bool | None
@@ -112,7 +111,8 @@ class HttpJsonClient:
         self._timeout_seconds = timeout_seconds
         self._transport = transport
         self._tracing = tracing if tracing is not None else SdkTracing.from_environment()
-        self._shared_client: httpx.AsyncClient | None = None
+        self._context_lock = Lock()
+        self._shared_client: tuple[asyncio.AbstractEventLoop, httpx.AsyncClient] | None = None
         self._memory_subject: str | None = None
 
     def for_user(self, user_id: str) -> HttpJsonClient:
@@ -134,10 +134,12 @@ class HttpJsonClient:
 
     async def __aenter__(self) -> Self:
         """Keep one connection pool open for a bounded multi-request operation."""
-        if self._shared_client is not None:
-            message = 'HTTP client context is already open'
-            raise RuntimeError(message)
-        self._shared_client = self._client()
+        loop = asyncio.get_running_loop()
+        with self._context_lock:
+            if self._shared_client is not None:
+                message = 'HTTP client context is already open'
+                raise RuntimeError(message)
+            self._shared_client = (loop, self._client())
         return self
 
     async def __aexit__(
@@ -148,10 +150,16 @@ class HttpJsonClient:
     ) -> None:
         """Close the bounded connection pool."""
         _ = exc_type, exc, traceback
-        client = self._shared_client
-        self._shared_client = None
-        if client is not None:
-            await client.aclose()
+        loop = asyncio.get_running_loop()
+        with self._context_lock:
+            if self._shared_client is None:
+                return
+            owner, client = self._shared_client
+            if owner is not loop:
+                message = 'HTTP client context must be closed on its owning event loop'
+                raise RuntimeError(message)
+            self._shared_client = None
+        await client.aclose()
 
     async def post(self, path: str, payload: JsonObject) -> JsonObject:
         """POST a JSON object and return a JSON object."""
@@ -174,7 +182,7 @@ class HttpJsonClient:
         while True:
             try:
                 return await self.post(path, payload)
-            except ConcurrentJobsLimitError as refusal:  # noqa: PERF203 - one per network attempt.
+            except ConcurrentJobsLimitError as refusal:
                 wait = concurrent_jobs_wait(refusal)
                 if waited + wait > self._run_start_wait_seconds:
                     raise
@@ -233,13 +241,13 @@ class HttpJsonClient:
 
     async def patch(self, path: str, payload: JsonObject) -> JsonObject:
         """PATCH a JSON object and return a JSON object."""
-        async with self._client() as client:
+        async with self._request_client() as client:
             response = await client.patch(path, json=payload, headers=self._headers())
             return _response_object(response)
 
     async def delete(self, path: str) -> JsonObject:
         """DELETE a JSON object and return a JSON object."""
-        async with self._client() as client:
+        async with self._request_client() as client:
             response = await client.delete(path, headers=self._headers())
             return _response_object(response)
 
@@ -251,7 +259,7 @@ class HttpJsonClient:
         headers: Mapping[str, str] | None = None,
     ) -> JsonObject:
         """GET a JSON object."""
-        async with self._client() as client:
+        async with self._request_client() as client:
             response = await client.get(
                 path,
                 params=params,
@@ -266,7 +274,7 @@ class HttpJsonClient:
         params: Mapping[str, str | int] | None = None,
     ) -> HttpBinaryResponse:
         """GET bounded response bytes and return only allowlisted transport facts."""
-        async with self._client() as client:
+        async with self._request_client() as client:
             response = await client.get(
                 path,
                 params=params,
@@ -290,22 +298,21 @@ class HttpJsonClient:
         The caller owns closing the returned response.
         """
         client = self._client()
-        request = client.build_request(
-            'GET',
-            path,
-            params=params,
-            headers={**self._headers(), **dict(headers or {}), 'Accept': 'text/event-stream'},
-        )
         response: httpx.Response | None = None
         try:
+            request = client.build_request(
+                'GET',
+                path,
+                params=params,
+                headers={**self._headers(), **dict(headers or {}), 'Accept': 'text/event-stream'},
+            )
             response = await client.send(request, stream=True)
             _raise_for_status(response)
         except BaseException:
             try:
-                if response is not None:
-                    await response.aclose()
-            finally:
-                await client.aclose()
+                await _close_response_and_client(response, client)
+            except (Exception, asyncio.CancelledError):  # noqa: BLE001 - preserve the original failure.
+                get_logger().debug('Could not finish HTTP stream cleanup after opening failed.')
             raise
         response.extensions['maivn_client'] = client
         return response
@@ -329,9 +336,11 @@ class HttpJsonClient:
 
     @asynccontextmanager
     async def _request_client(self) -> AsyncGenerator[httpx.AsyncClient]:
-        """Yield the bounded shared client or one request-scoped fallback client."""
-        if self._shared_client is not None:
-            yield self._shared_client
+        """Reuse the bounded client on its owning loop and scope other clients per request."""
+        with self._context_lock:
+            shared = self._shared_client
+        if shared is not None and shared[0] is asyncio.get_running_loop():
+            yield shared[1]
             return
         async with self._client() as client:
             yield client
@@ -458,10 +467,21 @@ def _string_field(value: JsonObject | None, key: str) -> str | None:
 
 async def close_stream_response(response: httpx.Response) -> None:
     """Close a streaming response and its owning transient client."""
-    client = response.extensions.get('maivn_client')
-    await response.aclose()
-    if isinstance(client, httpx.AsyncClient):
-        await client.aclose()
+    client = response.extensions.pop('maivn_client', None)
+    await _close_response_and_client(
+        response, client if isinstance(client, httpx.AsyncClient) else None
+    )
+
+
+async def _close_response_and_client(
+    response: httpx.Response | None, client: httpx.AsyncClient | None
+) -> None:
+    try:
+        if response is not None:
+            await response.aclose()
+    finally:
+        if client is not None:
+            await client.aclose()
 
 
 @dataclass(frozen=True, slots=True)

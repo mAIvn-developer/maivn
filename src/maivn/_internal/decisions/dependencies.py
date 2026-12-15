@@ -16,6 +16,7 @@ from maivn._internal.compat.decorators import (
     PRIVATE_DATA_DEPENDENCIES_ATTR,
     TOOL_DEPENDENCIES_ATTR,
 )
+from maivn._internal.concurrency import cancel_and_drain, ordered_map
 
 if TYPE_CHECKING:
     from maivn._internal.decisions.flow_execution import DecisionStage
@@ -326,7 +327,6 @@ async def execute_decision_call(  # noqa: C901 - one owned DAG scheduling loop.
     """Resolve the DAG and gates, then dispatch one validated local callback."""
     from maivn._internal.decisions.flow_execution import (
         context,
-        drain,
         immutable_results,
         rejected,
         run_stage,
@@ -380,7 +380,7 @@ async def execute_decision_call(  # noqa: C901 - one owned DAG scheduling loop.
                 if blocked is not None:
                     skipped = (name, blocked)
             if skipped is not None:
-                await drain(cast('list[asyncio.Task[object]]', list(running)))
+                await cancel_and_drain(running)
                 return DecisionCallResult(
                     'skipped', None, immutable_results(records), skipped[0], skipped[1]
                 )
@@ -394,7 +394,7 @@ async def execute_decision_call(  # noqa: C901 - one owned DAG scheduling loop.
             value = await call(MappingProxyType(injected))
         return DecisionCallResult('completed', value, immutable_results(records))
     except BaseException:
-        await drain(cast('list[asyncio.Task[object]]', list(running)))
+        await cancel_and_drain(running)
         raise
 
 
@@ -413,7 +413,7 @@ async def dispatch_decision_target(
             while not worker.done():
                 try:
                     await asyncio.shield(worker)
-                except asyncio.CancelledError:  # noqa: PERF203 - cleanup survives repeated cancellation.
+                except asyncio.CancelledError:
                     continue
                 except Exception:  # noqa: BLE001 - retain caller cancellation after worker failure.
                     break
@@ -462,27 +462,19 @@ class DecisionFunction:
         self, inputs: Iterable[Mapping[str, object]], *, max_concurrency: int = 4
     ) -> list[DecisionCallResult]:
         """Share one operation bound and drain every item on failure."""
-        from maivn._internal.decisions.flow_execution import drain
-
         _limit(max_concurrency)
         prepared = [self._validated(item) for item in inputs]
         operations = asyncio.Semaphore(max_concurrency)
-        tasks = [
-            asyncio.create_task(
-                execute_decision_call(
-                    self.target,
-                    item,
-                    lambda values: dispatch_decision_target(self.target, values),
-                    operations,
-                )
+
+        async def one(item: Mapping[str, object]) -> DecisionCallResult:
+            return await execute_decision_call(
+                self.target,
+                item,
+                lambda values: dispatch_decision_target(self.target, values),
+                operations,
             )
-            for item in prepared
-        ]
-        try:
-            return await asyncio.gather(*tasks)
-        except BaseException:
-            await drain(cast('list[asyncio.Task[object]]', tasks))
-            raise
+
+        return await ordered_map(prepared, one, max_concurrency)
 
 
 def decision_flow(target: Callable[..., object]) -> DecisionFunction:

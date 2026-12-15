@@ -44,6 +44,14 @@ def merge_extra_fields(
     return merged
 
 
+def read_tool_duration_ms(flat: dict[str, object], nested: dict[str, object] | None) -> int | None:
+    """Read authoritative timing from an event's flat or nested tool payload."""
+    value = flat.get('duration_ms')
+    if value is None and nested is not None:
+        value = nested.get('duration_ms')
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
 # MARK: Identity Helpers
 
 

@@ -1,32 +1,31 @@
 """Serialization helpers for bridge SSE payloads.
 
-Backed by orjson for speed and — critically — *valid* JSON on the wire:
-stdlib ``json.dumps`` emits the bare ``NaN``/``Infinity`` tokens that strict
-parsers (orjson, browser ``JSON.parse``) reject; orjson encodes them as
-``null``. orjson natively handles datetime/date/UUID/Enum/dict/list and, with
-``OPT_PASSTHROUGH_DATETIME``/``OPT_PASSTHROUGH_DATACLASS``, routes datetimes and
-dataclasses to :func:`_bridge_default` so their exact prior representation is
-preserved. The ``default`` callback covers the remaining types stdlib handled.
+Normalize rich values before encoding so strict clients always get valid
+JSON. The bridge renders non-finite numbers as null and preserves its
+integer, text and private-data boundaries even inside custom model dumps.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import ipaddress
+import json
 import logging
+import math
 from collections import UserString
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+from enum import Enum
 from fractions import Fraction
 from logging import Logger as LoggerProtocol
 from pathlib import PurePath
 from types import SimpleNamespace
 from typing import ClassVar, Protocol, TypeGuard, cast, runtime_checkable
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
-import orjson
 from pydantic import BaseModel
 
 from maivn._internal.compat.privacy import PrivateData
@@ -38,15 +37,9 @@ logger: LoggerProtocol = cast(
     cast('object', logging.getLogger('maivn.events._bridge')),
 )
 
-# orjson passes datetimes and dataclasses to ``default`` so we keep the exact
-# prior representation (``isoformat``/``asdict``); everything else uses orjson's
-# native handling (UUID -> str, Enum -> value, NaN/Inf -> null).
-_ORJSON_OPTIONS = orjson.OPT_PASSTHROUGH_DATETIME | orjson.OPT_PASSTHROUGH_DATACLASS
-
-# Plain stdlib values that reach ``default`` and cannot hold a PrivateData go out as
-# their text, as before the type-name fallback. ``time`` arrives via the datetime
-# passthrough; UUID and Enum never reach ``default`` (orjson encodes them).
+# Only known scalar types may use their text representation.
 _TEXT_VALUE_TYPES = (
+    UUID,
     Decimal,
     time,
     timedelta,
@@ -84,7 +77,7 @@ def _is_dataclass_instance(value: object) -> TypeGuard[_DataclassInstance]:
 
 
 def _bridge_default(o: object) -> object:
-    """Tolerant ``default`` for types orjson does not encode natively.
+    """Convert a rich value to its event representation.
 
     Prefers structured representations over ``__str__`` so frontends keep typed
     data. Sets become sorted lists; bytes become a UTF-8 string (replace errors)
@@ -96,6 +89,8 @@ def _bridge_default(o: object) -> object:
     """
     if isinstance(o, PrivateData):
         return private_data_descriptor(o)
+    if isinstance(o, Enum):
+        return o.value
     if isinstance(o, datetime | date):
         return o.isoformat()
     if isinstance(o, _TEXT_VALUE_TYPES):
@@ -147,12 +142,49 @@ def _structured(o: object) -> object | None:
     return None
 
 
+def _wire_value(value: object, active: set[int]) -> object:
+    """Keep the wire format strict before handing the tree to the standard encoder."""
+    if value is None or isinstance(value, str | bool):
+        return value
+    if isinstance(value, int):
+        if not -(2**63) <= value < 2**64:
+            raise TypeError('Integer outside the event wire range')
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+
+    # Track only ancestors. Two fields may legitimately share one object.
+    identity = id(value)
+    if identity in active:
+        raise TypeError('Circular event payload')
+    active.add(identity)
+    try:
+        if type(value) is dict:
+            result: dict[str, object] = {}
+            for key, item in cast('dict[object, object]', value).items():
+                # JSON would silently turn an integer key into a string and
+                # could send two entries with the same name.
+                if not isinstance(key, str):
+                    raise TypeError('Event keys must be strings')
+                result[key] = _wire_value(item, active)
+            return result
+        if type(value) in (tuple, list):
+            return [_wire_value(item, active) for item in cast('Sequence[object]', value)]
+        return _wire_value(_bridge_default(value), active)
+    finally:
+        active.remove(identity)
+
+
 def _encode(payload: dict[str, object]) -> str:
-    """Encode with the bridge's ``default``; any pydantic dump inside shows descriptors."""
+    """Serialize one compact, strictly UTF-8 event, including model-provided data."""
     with private_data_descriptors_only():
-        return orjson.dumps(payload, default=_bridge_default, option=_ORJSON_OPTIONS).decode(
-            'utf-8'
-        )
+        normalized = _wire_value(payload, set())
+    text = json.dumps(normalized, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
+    try:
+        text.encode('utf-8')
+    except UnicodeEncodeError:
+        raise TypeError('Invalid UTF-8 in event payload') from None
+    return text
 
 
 def safe_json_dumps(payload: dict[str, object]) -> str:
@@ -168,9 +200,7 @@ def safe_json_dumps(payload: dict[str, object]) -> str:
         return _encode(payload)
     except Exception:
         logger.exception('Failed to serialize SSE payload')
-        return orjson.dumps(
-            {'event': 'error', 'message': 'Failed to serialize event payload'}
-        ).decode('utf-8')
+        return '{"event":"error","message":"Failed to serialize event payload"}'
 
 
 def wire_text(value: str) -> str:
@@ -215,18 +245,7 @@ def build_safe_event_payload(
                 'message': 'Event payload could not be serialized for transport.',
             },
         }
-        try:
-            return orjson.dumps(fallback).decode('utf-8')
-        except Exception:  # noqa: BLE001 - the minimal fallback should be impossible to reject.
-            # Should be impossible, but never break the SSE stream.
-            return orjson.dumps(
-                {
-                    'id': event_id,
-                    'type': event_type,
-                    'timestamp': timestamp,
-                    'data': {'serialization_error': True},
-                }
-            ).decode('utf-8')
+        return json.dumps(fallback, ensure_ascii=False, allow_nan=False, separators=(',', ':'))
 
 
 __all__ = [

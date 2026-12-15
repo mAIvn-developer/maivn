@@ -48,8 +48,7 @@ from maivn.events._bridge.serialization import safe_json_dumps
 
 if TYPE_CHECKING:
     from collections.abc import Callable
-
-    from typing_extensions import Never
+    from typing import Never
 
     from maivn.events import BridgeAudience
 
@@ -163,7 +162,7 @@ def test_a_model_with_serializers_beside_private_data_is_emitted_by_type_name() 
 @pytest.mark.parametrize(
     'value',
     [
-        datetime.time(12, 30, tzinfo=datetime.timezone.utc),
+        datetime.time(12, 30, tzinfo=datetime.UTC),
         datetime.timedelta(hours=1, seconds=5),
         pathlib.PurePosixPath('/data/report.txt'),
         pathlib.PureWindowsPath(r'C:\data\report.txt'),
@@ -708,7 +707,7 @@ def test_custom_containers_are_walked_only_to_a_bound(audience: BridgeAudience) 
 
 
 def test_plain_containers_without_private_data_keep_their_items() -> None:
-    """Containers orjson does not encode keep a structured form instead of a type name."""
+    """Non-native containers keep a structured form instead of a type name."""
     payload: dict[str, object] = {
         'deque': collections.deque([1, 2]),
         'namespace': types.SimpleNamespace(a=1),

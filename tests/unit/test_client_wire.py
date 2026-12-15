@@ -117,10 +117,12 @@ def test_client_invoke_posts_once_and_builds_result_from_terminal_sse() -> None:
     assert calls[0][0] == 'POST'
     assert calls[0][1] == '/v1/invoke'
     assert calls[0][2] is not None
+    assert calls[0][2]['model'] == 'synthetic-model-id'
     assert calls[0][2]['run_config'] == {
         'user_id': 'usr-sdk',
         'thread_id': 'thr-sdk',
         'session_id': 'ses-sdk',
+        'model_directive': 'force',
     }
     assert 'stream_response' not in calls[0][2]
     # A result-only invoke tells the server nobody watches live text deltas.

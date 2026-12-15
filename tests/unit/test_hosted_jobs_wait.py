@@ -68,6 +68,40 @@ def test_wait_times_out_with_the_last_state() -> None:
         _ = _jobs(http).wait(_SESSION, timeout=0.05, poll_interval=0.01)
 
 
+@pytest.mark.parametrize('timeout', [0, -1])
+def test_nonpositive_wait_checks_once_and_validates_the_handle(timeout: int) -> None:
+    """An immediate status check can still return an already completed job."""
+    completed = _Http(['completed'])
+    assert _jobs(completed).wait(_SESSION, timeout=timeout).state == 'completed'
+    assert completed.gets == 1
+    running = _Http(['running', 'completed'])
+    with pytest.raises(TimeoutError, match=_SESSION):
+        _ = asyncio.run(_jobs(running).async_wait(_SESSION, timeout=timeout))
+    assert running.gets == 1
+    with pytest.raises(ValueError, match='invalid hosted job'):
+        _ = _jobs(running).wait('bad', timeout=timeout)
+    assert running.gets == 1
+
+
+def test_completion_cannot_override_simultaneous_caller_cancellation() -> None:
+    """Cancelling the waiter takes precedence over a simultaneous result."""
+
+    async def exercise() -> None:
+        owner = asyncio.current_task()
+        assert owner is not None
+
+        class CancellingHttp(_Http):
+            async def get(self, _path: str) -> dict[str, Any]:
+                assert owner is not None
+                owner.cancel()
+                return _status('completed')
+
+        _ = await _jobs(CancellingHttp([])).async_wait(_SESSION, timeout=2)
+
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(exercise())
+
+
 def test_wait_rejects_a_non_positive_poll_interval() -> None:
     """The poll interval must be positive."""
     with pytest.raises(ValueError, match='poll_interval'):
@@ -118,3 +152,33 @@ def test_server_refusal_of_local_tools_is_a_typed_error() -> None:
     assert caught.value.tool_names == ('lookup_order',)
     assert 'lookup_order' in str(caught.value)
     assert 'registered agent' in str(caught.value)
+
+
+@pytest.mark.parametrize('synchronous', [True, False])
+def test_wait_timeout_interrupts_an_inflight_status_read(*, synchronous: bool) -> None:
+    """Both wait methods stop their local GET at the deadline."""
+
+    class SlowHttp(_Http):
+        stopped = False
+
+        async def get(self, _path: str) -> dict[str, Any]:
+            self.gets += 1
+            try:
+                await asyncio.sleep(0.5)
+                return _status('completed')
+            finally:
+                self.stopped = True
+
+    http = SlowHttp([])
+    client = _jobs(http)
+
+    def wait() -> None:
+        if synchronous:
+            _ = client.wait(_SESSION, timeout=0.1)
+        else:
+            _ = asyncio.run(client.async_wait(_SESSION, timeout=0.1))
+
+    with pytest.raises(TimeoutError, match=_SESSION):
+        wait()
+    assert http.gets == 1
+    assert http.stopped

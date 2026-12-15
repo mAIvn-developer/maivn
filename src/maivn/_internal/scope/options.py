@@ -14,7 +14,6 @@ from maivn._internal.compat.options import (
 )
 from maivn._internal.compat.tooling import compile_tool_metadata
 from maivn._internal.models import (
-    InvokeResponse,
     JsonObject,
     ModelDirective,
     RoutingPreference,
@@ -395,10 +394,3 @@ def _update_typed_model_choice(updates: dict[str, object], model: ModelChoice) -
     if model.model_id is not None:
         updates['model'] = model.model_id
         updates['model_directive'] = 'force'
-
-
-def response_with_thread_id(response: InvokeResponse, thread_id: str | None) -> InvokeResponse:
-    """Stamp the resolved thread id onto a response that did not carry one."""
-    if response.thread_id is not None or thread_id is None:
-        return response
-    return response.model_copy(update={'thread_id': thread_id})

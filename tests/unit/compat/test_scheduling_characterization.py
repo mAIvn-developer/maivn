@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
@@ -33,8 +33,8 @@ from maivn import (
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
 
-_FAR_FUTURE = datetime(2099, 1, 1, tzinfo=timezone.utc)
-_EPOCH = datetime(2026, 1, 1, tzinfo=timezone.utc)
+_FAR_FUTURE = datetime(2099, 1, 1, tzinfo=UTC)
+_EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 
 
 def _wait_for(predicate: Callable[[], bool], *, timeout: float = 2.0) -> bool:
@@ -80,7 +80,7 @@ def test_at_schedule_is_strictly_after_and_attaches_timezone_to_naive_times() ->
     assert schedule.when == datetime(2026, 1, 1, 12, 0, tzinfo=ZoneInfo('Europe/Paris'))
     assert schedule.next_after(schedule.when - timedelta(microseconds=1)) == schedule.when
     assert schedule.next_after(schedule.when) is None
-    utc_noon = AtSchedule(datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc), tz='Europe/Paris')
+    utc_noon = AtSchedule(datetime(2026, 1, 1, 12, 0, tzinfo=UTC), tz='Europe/Paris')
     assert utc_noon.when.utcoffset() == timedelta(hours=1)
     assert utc_noon.when.hour == 13  # noqa: PLR2004 - noon UTC is 13:00 in Paris
 
@@ -109,22 +109,22 @@ def test_interval_schedule_steps_strictly_forward_from_start() -> None:
 
 def test_interval_schedule_defaults_to_now_in_utc() -> None:
     """Without a start the grid begins now, in UTC."""
-    before = datetime.now(timezone.utc)
+    before = datetime.now(UTC)
     schedule = IntervalSchedule(timedelta(hours=1))
-    assert schedule.tz is timezone.utc
-    assert before <= schedule.start <= datetime.now(timezone.utc)
+    assert schedule.tz is UTC
+    assert before <= schedule.start <= datetime.now(UTC)
 
 
 def test_cron_schedule_uses_its_timezone() -> None:
     """Cron fields are evaluated in the schedule's timezone."""
     schedule = CronSchedule('0 9 * * *', tz='America/New_York')
-    after = datetime(2026, 1, 1, 15, 0, tzinfo=timezone.utc)
+    after = datetime(2026, 1, 1, 15, 0, tzinfo=UTC)
     next_at = schedule.next_after(after)
     assert next_at is not None
-    assert next_at.astimezone(timezone.utc) == datetime(2026, 1, 2, 14, 0, tzinfo=timezone.utc)
-    fixed = CronSchedule('*/15 * * * *', tz=timezone.utc)
+    assert next_at.astimezone(UTC) == datetime(2026, 1, 2, 14, 0, tzinfo=UTC)
+    fixed = CronSchedule('*/15 * * * *', tz=UTC)
     assert fixed.next_after(datetime(2026, 1, 1, 0, 0)) == datetime(  # noqa: DTZ001
-        2026, 1, 1, 0, 15, tzinfo=timezone.utc
+        2026, 1, 1, 0, 15, tzinfo=UTC
     )
 
 
@@ -686,7 +686,7 @@ def test_stopped_and_finished_jobs_leave_the_live_list() -> None:
 
 def test_start_window_defers_the_first_fire_to_the_window_start() -> None:
     """The first fire is the first grid time at or after ``start_at``."""
-    start = datetime.now(timezone.utc)
+    start = datetime.now(UTC)
     interval = timedelta(milliseconds=25)
     start_at = start + 4 * interval
     done = threading.Event()

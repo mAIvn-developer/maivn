@@ -22,6 +22,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from http import HTTPStatus
@@ -36,6 +37,7 @@ from maivn_contracts.agents.fingerprint import definition_digest
 from maivn.__version__ import __version__
 from maivn._internal.claiming import ClaimListener, WorkClaimer, WorkLoop, WorkRunner
 from maivn._internal.compat.logging import get_logger
+from maivn._internal.concurrency import cancel_and_drain
 from maivn._internal.config import PROJECT_ID_ENV_VAR
 from maivn._internal.errors import ConfigurationError, MaivnHTTPError, MaivnSDKError
 from maivn._internal.retry_policy import is_terminal as _is_terminal
@@ -45,8 +47,7 @@ from maivn._internal.transport.http import JsonObject
 
 if TYPE_CHECKING:
     from types import TracebackType
-
-    from typing_extensions import Self
+    from typing import Self
 
     from maivn._internal.client import Client
     from maivn._internal.config import ClientConfig
@@ -362,23 +363,19 @@ class ServingSession:
 
     async def _serve_until_cancelled(self) -> None:
         """Run the heartbeat and, when there is one, the claim loop together."""
-        tasks: list[asyncio.Future[None]] = [
-            asyncio.ensure_future(self._heartbeat_forever()),
-        ]
+        tasks = [asyncio.create_task(self._heartbeat_forever())]
         work = self._work
         if work is not None:
-            tasks.append(asyncio.ensure_future(work.run()))
+            tasks.append(asyncio.create_task(work.run()))
         try:
-            done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_EXCEPTION)
+            done, _pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 # Re-raises whichever loop stopped, so a terminal refusal
                 # surfaces to the developer instead of leaving one loop
                 # running and the process looking healthy.
                 task.result()
         finally:
-            for task in tasks:
-                _ = task.cancel()
-            _ = await asyncio.gather(*tasks, return_exceptions=True)
+            await cancel_and_drain(tasks)
 
     async def _heartbeat_forever(self) -> None:
         while True:
@@ -387,7 +384,14 @@ class ServingSession:
 
     async def __aenter__(self) -> Self:
         """Announce this process on the way in."""
-        _ = await self.announce()
+        try:
+            _ = await self.announce()
+        except BaseException:
+            # The response can name the process before its served version is
+            # validated. Entering failed, so __aexit__ will not clean it up.
+            with suppress(Exception):
+                await self.stop()
+            raise
         return self
 
     async def __aexit__(
@@ -475,7 +479,7 @@ class ServingSession:
                 return await call()
             # PERF203: catching inside the loop is what a retry IS; the cost of
             # a handler frame is irrelevant next to the network call it guards.
-            except (MaivnHTTPError, httpx.HTTPError) as exc:  # noqa: PERF203
+            except (MaivnHTTPError, httpx.HTTPError) as exc:
                 if attempt == attempts or not _is_transient(exc):
                     raise
                 self._emit('retrying', detail=f'{_detail(exc)}; retrying in {delay:.1f}s')

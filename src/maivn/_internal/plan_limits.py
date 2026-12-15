@@ -14,8 +14,6 @@ predicate in the SDK asks `is_plan_limit_error` before it asks about the
 status, which is why the answer cannot drift between the claim loop and the
 serving loop.
 
-3.10-compatible on purpose (SDK floor): no `StrEnum`, no `match`, and every
-`X | Y` annotation lives under `from __future__ import annotations`.
 """
 
 from __future__ import annotations

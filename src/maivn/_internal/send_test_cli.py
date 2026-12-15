@@ -26,7 +26,7 @@ import os
 import re
 import sys
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from email import policy
 from email.message import EmailMessage
 from pathlib import Path
@@ -301,7 +301,7 @@ def _email_sample(options: argparse.Namespace) -> bytes:
         {
             'schema_version': '1',
             'message_id': message_id,
-            'received_at': datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z'),
+            'received_at': datetime.now(UTC).isoformat().replace('+00:00', 'Z'),
             # The gateway vouches for sender authentication; the sample passes.
             'authentication': {
                 'spf': 'pass',

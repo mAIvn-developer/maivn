@@ -21,8 +21,7 @@ from maivn._internal.transport.sse_client import SseParseError, iter_sse_events,
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable
-
-    from typing_extensions import Self
+    from typing import Self
 
 _KEY = 'sk-transport-sentinel-key'
 _BASE = 'https://api.example'

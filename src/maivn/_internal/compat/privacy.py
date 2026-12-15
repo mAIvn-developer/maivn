@@ -17,7 +17,7 @@ import re
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, ClassVar, cast
 from uuid import uuid4
 
@@ -113,7 +113,7 @@ def _new_message_id() -> str:
 
 
 def _timestamp() -> str:
-    return datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+    return datetime.now(UTC).isoformat().replace('+00:00', 'Z')
 
 
 class PrivateData(BaseModel):

@@ -6,7 +6,7 @@ trigger never sends anything, and any accidental request would get a 500.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 
 import httpx
 import pytest
@@ -50,7 +50,7 @@ def test_remote_cron_defaults_to_utc_and_sixty_seconds_of_jitter() -> None:
     }
     assert _schedule(agent.cron('0 9 * * *')) == expected
     assert _schedule(agent.cron('0 9 * * *', tz='UTC')) == expected
-    assert _schedule(agent.cron('0 9 * * *', tz=timezone.utc)) == expected
+    assert _schedule(agent.cron('0 9 * * *', tz=UTC)) == expected
 
 
 def test_remote_cron_refuses_a_fixed_offset_timezone() -> None:
@@ -129,7 +129,7 @@ def test_local_modes_and_at_return_compatibility_builders() -> None:
     agent = _agent()
     local_cron = agent.cron('*/5 * * * *', mode='local', max_runs=1)
     local_interval = agent.interval(timedelta(milliseconds=250), mode='local')
-    one_shot = agent.at(datetime(2099, 1, 1, tzinfo=timezone.utc), name='later')
+    one_shot = agent.at(datetime(2099, 1, 1, tzinfo=UTC), name='later')
     for builder in (local_cron, local_interval, one_shot):
         assert isinstance(builder, CronInvocationBuilder)
     assert agent.declared_triggers == []

@@ -10,7 +10,7 @@ import base64
 import hashlib
 from binascii import Error as Base64Error
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import ClassVar, TypeAlias, cast
 from uuid import uuid4
 
@@ -37,7 +37,7 @@ def _new_message_id() -> str:
 
 
 def _timestamp() -> str:
-    return datetime.now(timezone.utc).isoformat().replace('+00:00', 'Z')
+    return datetime.now(UTC).isoformat().replace('+00:00', 'Z')
 
 
 AttachmentInput: TypeAlias = Attachment | Mapping[str, object]

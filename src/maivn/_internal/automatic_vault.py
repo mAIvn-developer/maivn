@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 from dataclasses import dataclass, field
@@ -11,6 +10,7 @@ from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit, urlunsplit
 from uuid import UUID
 
+from maivn._internal.concurrency import run_file_io
 from maivn._internal.errors import ConfigurationError
 from maivn._internal.private_data_store import (
     EncryptedFilePrivateDataStore,
@@ -94,17 +94,35 @@ class AutomaticVault:
         path = None if directory is None else str(directory)
         try:
             native = _native().LocalVault
-            if not has_values and not await asyncio.to_thread(_requires_open, native, path=path):
+            if not has_values and not await run_file_io(_requires_open, native, path=path):
                 return None
-        except Exception:  # noqa: BLE001 - sanitize untrusted provider/native errors.
+        except Exception:  # noqa: BLE001 - native errors are kept outside the public exception.
+            native = None
+        if native is None:
             raise VaultSetupError(_SETUP_HELP) from None
         if self._config is None:
             self._config = local_vault_from_environment()
+        scope = await self._verified_scope()
+        try:
+            if not has_values and not await run_file_io(_requires_open, native, scope, path=path):
+                return None
+            vault = await run_file_io(self._open, native, scope, path)
+            store = EncryptedFilePrivateDataStore.from_native(vault)
+        except Exception:  # noqa: BLE001 - native errors are kept outside the public exception.
+            store = None
+        if store is None:
+            raise VaultSetupError(_SETUP_HELP) from None
+        self._store = store
+        return store
+
+    async def _verified_scope(self) -> str:
         try:
             http = self._http()
             identity = await http.get('/v1/vault/identity')
             scope = _scope(http.base_url, identity)
-        except Exception:  # noqa: BLE001 - sanitize untrusted provider/native errors.
+        except Exception:  # noqa: BLE001 - identity errors are kept outside the public exception.
+            scope = None
+        if scope is None:
             message = (
                 'Unable to verify vault account identity. '
                 'Check your API key and network connection. '
@@ -113,17 +131,7 @@ class AutomaticVault:
                 'open the local vault.'
             )
             raise VaultSetupError(message) from None
-        try:
-            if not has_values and not await asyncio.to_thread(
-                _requires_open, native, scope, path=path
-            ):
-                return None
-            vault = await asyncio.to_thread(self._open, native, scope, path)
-            store = EncryptedFilePrivateDataStore.from_native(vault)
-        except Exception:  # noqa: BLE001 - sanitize untrusted provider/native errors.
-            raise VaultSetupError(_SETUP_HELP) from None
-        self._store = store
-        return store
+        return scope
 
     async def merge(
         self,
@@ -140,6 +148,8 @@ class AutomaticVault:
                 await store.remember(thread_id, pairs)
             stored = await store.resolve(thread_id, ())
         except Exception:  # noqa: BLE001 - native diagnostics are not public SDK errors.
+            stored = None
+        if stored is None:
             raise VaultSetupError(_SETUP_HELP) from None
         return merged_private_data(stored, supplied) if stored or supplied else supplied
 
@@ -152,17 +162,24 @@ class AutomaticVault:
             return
         try:
             await store.remember(thread_id, pairs)
-        except Exception:  # noqa: BLE001 - native diagnostics are not public SDK errors.
-            raise VaultSetupError(_SETUP_HELP) from None
+        except Exception:  # noqa: BLE001, S110 - raise outside private diagnostic context.
+            pass
+        else:
+            return
+        raise VaultSetupError(_SETUP_HELP) from None
 
     async def forget(self, thread_id: str) -> None:
         """Purge local values without creating a new vault or leaking native errors."""
         store = await self.store(has_values=False)
-        if store is not None:
-            try:
-                await store.forget(thread_id)
-            except Exception:  # noqa: BLE001 - native diagnostics are not public SDK errors.
-                raise VaultSetupError(_SETUP_HELP) from None
+        if store is None:
+            return
+        try:
+            await store.forget(thread_id)
+        except Exception:  # noqa: BLE001, S110 - raise outside private diagnostic context.
+            pass
+        else:
+            return
+        raise VaultSetupError(_SETUP_HELP) from None
 
     def _open(self, native: Any, scope: str, path: str | None) -> Any:
         secret = None

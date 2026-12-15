@@ -24,8 +24,7 @@ from maivn._internal.transport.http import HttpJsonClient
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
-
-    from typing_extensions import Self
+    from typing import Self
 
 
 class _LoopBoundTransport(httpx.AsyncBaseTransport):

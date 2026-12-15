@@ -4,23 +4,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Literal, cast, overload
+from typing import TYPE_CHECKING, Literal, cast
 
 from maivn._internal.api.async_stream import run_blocking
 from maivn._internal.claiming import RunReport
 from maivn._internal.client import Client
-from maivn._internal.compat.interrupts import (
-    FollowupInputHandler,
-    FollowupQuestionsConfig,
-    default_terminal_followup,
-)
 from maivn._internal.compat.invocation import (
-    EventInvocationBuilder,
     StructuredOutputInvocationBuilder,
     coerce_structured_response,
     response_from_stream_events,
-    run_abatch,
-    run_batch,
 )
 from maivn._internal.compat.options import (
     MemoryConfig,
@@ -41,6 +33,7 @@ from maivn._internal.removed_settings import (
     refuse_removed_keywords,
 )
 from maivn._internal.reporting.terminal_reporter.factory import create_reporter
+from maivn._internal.scope import shared
 from maivn._internal.scope.execution_hooks import (
     ainvoke_with_scope_hooks,
     async_invoke_with_scope_hooks,
@@ -48,7 +41,6 @@ from maivn._internal.scope.execution_hooks import (
     scope_execution_hooks,
     stream_with_scope_hooks,
 )
-from maivn._internal.scope.followup import FollowupInvocationBuilder
 from maivn._internal.scope.normalization import (
     coerce_memory_config,
     coerce_optional_memory_config,
@@ -65,24 +57,24 @@ from maivn._internal.scope.options import (
     checked_max_cycles,
     messages_with_system_prompt,
     plan_structured_output,
-    response_with_thread_id,
 )
 from maivn._internal.scope.preparation import (
     ScopeDefaults,
-    merge_system_tools_config,
 )
 from maivn._internal.scope.resource_binding import aregister_scope_resources_once
 from maivn._internal.scope.skill_authoring import (
     agent_scope,
-    append_unique,
     build_auto_skills,
     skill_request,
     skill_set_from_input,
     skill_set_with_scope,
 )
-from maivn._internal.scope.stream_reporting import report_event, reported_stream
+from maivn._internal.scope.stream_reporting import (
+    report_event,
+    reported_response,
+    reported_stream,
+)
 from maivn._internal.scope.tools import (
-    compile_scope_tools,
     has_final_tool,
     resolve_force_final_tool,
     select_targeted_tools,
@@ -104,15 +96,13 @@ from maivn._internal.serving import (
     build_serving_manifest,
     resolve_project_id,
 )
-from maivn._internal.thread import BoundThread
+from maivn._internal.stream_response import response_with_thread_id
 
 if TYPE_CHECKING:
     from collections.abc import (
         AsyncGenerator,
-        Awaitable,
         Callable,
         Generator,
-        Iterable,
         Mapping,
         Sequence,
     )
@@ -125,24 +115,15 @@ if TYPE_CHECKING:
     from maivn._internal.claiming import ClaimedWork, ClaimListener, WorkRunner
     from maivn._internal.compat.mcp import MCPServer
     from maivn._internal.compat.privacy import (
-        DocumentAdjustmentResponse,
         PrivateData,
-        RedactionPreviewResponse,
     )
-    from maivn._internal.decisions.flow import DecisionInvocationBuilder
-    from maivn._internal.decisions.flow_models import DecisionQuestion
-    from maivn._internal.decisions.gates import DecisionRequirement
-    from maivn._internal.decisions.runtime import DecisionClient
     from maivn._internal.models import (
-        ApprovalDecision,
         InvokeResponse,
-        JsonObject,
         ProviderUsage,
         RoutingPreference,
         RunOptions,
         StreamEvent,
         ThreadAccepted,
-        ThreadState,
         ToolMetadata,
     )
     from maivn._internal.serving import ServingListener
@@ -235,30 +216,29 @@ class Agent:
                 )
                 raise ValueError(message) from exc
 
-    def decide(
-        self,
-        name: str,
-        *,
-        client: DecisionClient,
-        questions: Mapping[str, DecisionQuestion],
-        at: Literal['before', 'after'] = 'before',
-        require: DecisionRequirement | None = None,
-        max_concurrency: int = 4,
-        native_batch: bool = False,
-    ) -> DecisionInvocationBuilder:
-        """Declare optional decisions around an invocation without executing them."""
-        from maivn._internal.decisions.flow import (  # noqa: PLC0415 - avoid initialization cycles.
-            DecisionInvocationBuilder,
-        )
-
-        return DecisionInvocationBuilder(self, client).decide(
-            name,
-            questions=questions,
-            at=at,
-            require=require,
-            max_concurrency=max_concurrency,
-            native_batch=native_batch,
-        )
+    # Bind shared behavior without adding a public base class.
+    decide = shared.decide
+    allow_followup_questions = shared.allow_followup_questions
+    events = shared.events
+    preview_redaction = shared.preview_redaction
+    apreview_redaction = shared.apreview_redaction
+    adjust_documents = shared.adjust_documents
+    aadjust_documents = shared.aadjust_documents
+    batch = shared.batch
+    abatch = shared.abatch
+    start_thread = shared.start_thread
+    post_thread_message = shared.post_thread_message
+    time_travel_thread = shared.time_travel_thread
+    submit_approval = shared.submit_approval
+    asubmit_approval = shared.asubmit_approval
+    get_thread = shared.get_thread
+    aget_thread = shared.aget_thread
+    thread = shared.thread
+    thread_events = shared.thread_events
+    athread_events = shared.athread_events
+    compile_tools = shared.compile_tools
+    resolve_system_tools_config = shared.resolve_system_tools_config
+    attach_skill = shared.attach_skill
 
     @refuse_removed_keywords('Agent.invoke()', REMOVED_CALL_SETTINGS)
     def invoke(
@@ -356,27 +336,6 @@ class Agent:
         )
         return coerce_structured_response(response, structured_output, final_tools=plan.tools)
 
-    def allow_followup_questions(
-        self,
-        *,
-        input_handler: FollowupInputHandler = default_terminal_followup,
-        max_questions: int = 3,
-        max_questions_per_thread: int = 10,
-        response_schema: JsonObject | type[BaseModel] | None = None,
-        timeout: int | None = None,
-    ) -> FollowupInvocationBuilder:
-        """Return an inline per-call builder that enables runtime follow-up questions."""
-        return FollowupInvocationBuilder(
-            self,
-            FollowupQuestionsConfig(
-                input_handler=input_handler,
-                max_questions=max_questions,
-                max_questions_per_thread=max_questions_per_thread,
-                response_schema=response_schema,
-                timeout=timeout,
-            ),
-        )
-
     @refuse_removed_keywords('Agent.ainvoke()', REMOVED_CALL_SETTINGS)
     async def ainvoke(
         self,
@@ -433,23 +392,20 @@ class Agent:
         hooks = scope_execution_hooks(self)
         if stream_response or verbose:
             reporter = create_reporter() if verbose else None
-            events = [
-                report_event(event, reporter)
-                async for event in ainvoke_with_scope_hooks(
-                    lambda: self._client.astream(
-                        resolved_messages,
-                        options=resolved_options,
-                        tools=plan.tools,
-                        private_data=private_data_mapping(self.private_data),
-                        force_final_tool=plan.force_final_tool,
-                    ),
-                    hooks,
-                    scope=self,
-                    messages=resolved_messages,
-                )
-            ]
+            events = ainvoke_with_scope_hooks(
+                lambda: self._client.astream(
+                    resolved_messages,
+                    options=resolved_options,
+                    tools=plan.tools,
+                    private_data=private_data_mapping(self.private_data),
+                    force_final_tool=plan.force_final_tool,
+                ),
+                hooks,
+                scope=self,
+                messages=resolved_messages,
+            )
             response = response_with_thread_id(
-                response_from_stream_events(events),
+                await reported_response(events, reporter),
                 resolved_options.thread_id,
             )
             return coerce_structured_response(response, structured_output, final_tools=plan.tools)
@@ -606,160 +562,9 @@ class Agent:
         finally:
             await events.aclose()
 
-    def preview_redaction(
-        self, prompt: SdkMessagesInput, **preview_options: object
-    ) -> RedactionPreviewResponse:
-        """Preview the shielded copy this agent would send, system prompt included.
-
-        Prepends ``system_prompt`` exactly as :meth:`invoke` does, so
-        ``preview.approved_messages()`` can be passed straight back to
-        :meth:`invoke` with ``RunOptions(redaction_preview_id=...)``. Keyword
-        options are those of :meth:`Client.preview_redaction`.
-        """
-        return run_blocking(lambda: self.apreview_redaction(prompt, **preview_options))
-
-    async def apreview_redaction(
-        self, prompt: SdkMessagesInput, **preview_options: object
-    ) -> RedactionPreviewResponse:
-        """Asynchronously preview the shielded copy, system prompt included."""
-        messages = messages_with_system_prompt(prompt, self.system_prompt)
-        preview = cast(
-            'Callable[..., Awaitable[RedactionPreviewResponse]]', self._client.apreview_redaction
-        )
-        return await preview(messages, **preview_options)
-
-    def adjust_documents(
-        self, prompt: SdkMessagesInput | None = None, **adjust_options: object
-    ) -> DocumentAdjustmentResponse:
-        """Pre-run document outline, skew, and tilt adjustment (enabled by default)."""
-        return run_blocking(lambda: self.aadjust_documents(prompt, **adjust_options))
-
-    async def aadjust_documents(
-        self, prompt: SdkMessagesInput | None = None, **adjust_options: object
-    ) -> DocumentAdjustmentResponse:
-        """Asynchronously adjust document outline, skew, and tilt before invocation."""
-        messages = (
-            messages_with_system_prompt(prompt, self.system_prompt, turn_scoped=True)
-            if prompt is not None
-            else None
-        )
-        adjust = cast(
-            'Callable[..., Awaitable[DocumentAdjustmentResponse]]',
-            self._client.aadjust_documents,
-        )
-        return await adjust(messages, **adjust_options)
-
     def structured_output(self, model: type[BaseModel]) -> StructuredOutputInvocationBuilder:
         """Return a bound invocable that validates the final response as ``model``."""
         return StructuredOutputInvocationBuilder(self, model)
-
-    def events(
-        self,
-        *,
-        include: Iterable[str] | str | None = None,
-        exclude: Iterable[str] | str | None = None,
-        on_event: Callable[[dict[str, object]], None] | None = None,
-        auto_verbose: bool = False,
-    ) -> EventInvocationBuilder:
-        """Return a bound event-stream invocation wrapper."""
-        return EventInvocationBuilder(
-            self,
-            include=include,
-            exclude=exclude,
-            on_event=on_event,
-            auto_verbose=auto_verbose,
-        )
-
-    @overload
-    def batch(
-        self,
-        inputs: Iterable[SdkMessagesInput],
-        *,
-        max_concurrency: int | None = None,
-        return_exceptions: Literal[False] = False,
-        **invoke_kwargs: object,
-    ) -> list[InvokeResponse]: ...
-
-    @overload
-    def batch(
-        self,
-        inputs: Iterable[SdkMessagesInput],
-        *,
-        max_concurrency: int | None = None,
-        return_exceptions: Literal[True],
-        **invoke_kwargs: object,
-    ) -> list[InvokeResponse | BaseException]: ...
-
-    def batch(
-        self,
-        inputs: Iterable[SdkMessagesInput],
-        *,
-        max_concurrency: int | None = None,
-        return_exceptions: bool = False,
-        **invoke_kwargs: object,
-    ) -> list[InvokeResponse] | list[InvokeResponse | BaseException]:
-        """Invoke this agent for multiple inputs concurrently.
-
-        ``max_concurrency=None`` uses ``DEFAULT_BATCH_CONCURRENCY`` (shared with
-        :meth:`abatch`). With ``return_exceptions=True`` a failing input yields
-        its exception in place and the other inputs still return.
-        """
-        return run_batch(
-            self,
-            inputs,
-            max_concurrency=max_concurrency,
-            invoke_kwargs=invoke_kwargs,
-            return_exceptions=return_exceptions,
-        )
-
-    @overload
-    async def abatch(
-        self,
-        inputs: Iterable[SdkMessagesInput],
-        *,
-        max_concurrency: int | None = None,
-        return_exceptions: Literal[False] = False,
-        **invoke_kwargs: object,
-    ) -> list[InvokeResponse]: ...
-
-    @overload
-    async def abatch(
-        self,
-        inputs: Iterable[SdkMessagesInput],
-        *,
-        max_concurrency: int | None = None,
-        return_exceptions: Literal[True],
-        **invoke_kwargs: object,
-    ) -> list[InvokeResponse | BaseException]: ...
-
-    async def abatch(
-        self,
-        inputs: Iterable[SdkMessagesInput],
-        *,
-        max_concurrency: int | None = None,
-        return_exceptions: bool = False,
-        **invoke_kwargs: object,
-    ) -> list[InvokeResponse] | list[InvokeResponse | BaseException]:
-        """Asynchronously invoke this agent for multiple inputs concurrently.
-
-        Same concurrency default and ``return_exceptions`` semantics as :meth:`batch`.
-        """
-        return await run_abatch(
-            self,
-            inputs,
-            max_concurrency=max_concurrency,
-            invoke_kwargs=invoke_kwargs,
-            return_exceptions=return_exceptions,
-        )
-
-    def start_thread(
-        self,
-        messages: SdkMessagesInput,
-        *,
-        options: RunOptions | None = None,
-    ) -> ThreadAccepted:
-        """Start a thread session for this agent."""
-        return run_blocking(lambda: self.astart_thread(messages, options=options))
 
     async def astart_thread(
         self,
@@ -780,16 +585,6 @@ class Agent:
             force_final_tool=self.force_final_tool,
         )
 
-    def post_thread_message(
-        self,
-        thread_id: str,
-        message: SdkMessagesInput,
-        *,
-        options: RunOptions | None = None,
-    ) -> ThreadAccepted:
-        """Continue a thread with a user message."""
-        return run_blocking(lambda: self.apost_thread_message(thread_id, message, options=options))
-
     async def apost_thread_message(
         self,
         thread_id: str,
@@ -809,26 +604,6 @@ class Agent:
             tools=self.compile_tools(),
             private_data=private_data_mapping(self.private_data),
             force_final_tool=self.force_final_tool,
-        )
-
-    def time_travel_thread(
-        self,
-        thread_id: str,
-        *,
-        checkpoint_id: str,
-        message: SdkMessagesInput,
-        branch_from_message_id: str | None = None,
-        options: RunOptions | None = None,
-    ) -> ThreadAccepted:
-        """Continue this agent from a prior checkpoint without changing thread id."""
-        return run_blocking(
-            lambda: self.atime_travel_thread(
-                thread_id,
-                checkpoint_id=checkpoint_id,
-                message=message,
-                branch_from_message_id=branch_from_message_id,
-                options=options,
-            )
         )
 
     async def atime_travel_thread(
@@ -985,26 +760,6 @@ class Agent:
         finally:
             await events.aclose()
 
-    def submit_approval(
-        self,
-        thread_id: str,
-        interrupt_id: str,
-        *,
-        decision: ApprovalDecision,
-    ) -> ThreadAccepted:
-        """Submit a thread approval decision."""
-        return self._client.submit_approval(thread_id, interrupt_id, decision=decision)
-
-    async def asubmit_approval(
-        self,
-        thread_id: str,
-        interrupt_id: str,
-        *,
-        decision: ApprovalDecision,
-    ) -> ThreadAccepted:
-        """Submit a thread approval decision asynchronously."""
-        return await self._client.asubmit_approval(thread_id, interrupt_id, decision=decision)
-
     def session_usage(self, session_id: str) -> ProviderUsage:
         """Return a usage snapshot for the session and its recorded related work.
 
@@ -1018,51 +773,6 @@ class Agent:
     async def asession_usage(self, session_id: str) -> ProviderUsage:
         """Return provider-reported usage for a session asynchronously."""
         return await self._client.asession_usage(session_id)
-
-    def get_thread(self, thread_id: str) -> ThreadState:
-        """Fetch thread state and history."""
-        return self._client.get_thread(thread_id)
-
-    async def aget_thread(self, thread_id: str) -> ThreadState:
-        """Fetch thread state and history asynchronously."""
-        return await self._client.aget_thread(thread_id)
-
-    def thread(
-        self, thread_id: str | None = None, *, options: RunOptions | None = None
-    ) -> BoundThread:
-        """Bind a conversation identity while preserving this agent's execution defaults."""
-        return BoundThread(
-            self,
-            thread_id,
-            options=options,
-            pass_thread_id=True,
-            session_events=lambda session_id, replay_options: self._client.stream_session(
-                session_id, options=replay_options
-            ),
-        )
-
-    def thread_events(
-        self,
-        thread_id: str,
-        *,
-        options: RunOptions | None = None,
-    ) -> Generator[StreamEvent, None, None]:
-        """Stream thread events."""
-        return self._client.thread_events(thread_id, options=options)
-
-    async def athread_events(
-        self,
-        thread_id: str,
-        *,
-        options: RunOptions | None = None,
-    ) -> AsyncGenerator[StreamEvent, None]:
-        """Stream thread events asynchronously."""
-        events = self._client.athread_events(thread_id, options=options)
-        try:
-            async for event in events:
-                yield event
-        finally:
-            await events.aclose()
 
     def add_tool(
         self,
@@ -1149,10 +859,6 @@ class Agent:
         """Return MCP servers registered with this agent."""
         return list(self.mcp_servers)
 
-    def compile_tools(self) -> list[ToolMetadata]:
-        """Return the v1-compatible cached local tool metadata list."""
-        return compile_scope_tools(self)
-
     def validate_tool_configuration(self) -> None:
         """Validate local tool metadata for v1-compatible final-output routing."""
         validate_tool_metadata(self.tools, owner=f"Agent '{self.name}'")
@@ -1167,24 +873,6 @@ class Agent:
         return MemoryConfig.merge(
             coerce_memory_config(self.memory_config),
             coerce_optional_memory_config(override),
-        )
-
-    def resolve_system_tools_config(
-        self,
-        override: object = None,
-        *,
-        allow_private: bool | None = None,
-    ) -> SystemToolsConfig:
-        """Merge the agent's system-tool defaults with optional per-call values.
-
-        ``allow_private``, when set, wins over the agent's
-        ``allow_private_in_system_tools`` and any ``allow_private_data``.
-        """
-        return merge_system_tools_config(
-            self.system_tools_config,
-            override,
-            allow_private=self.allow_private_in_system_tools,
-            allow_private_override=allow_private,
         )
 
     def add_skill(
@@ -1218,11 +906,6 @@ class Agent:
         )
         self.skill_sets.append(registered)
         return registered
-
-    def attach_skill(self, skill_id: str) -> str:
-        """Pin one stored skill for explicit injection on future runs."""
-        append_unique(self.attached_skill_ids, skill_id)
-        return skill_id
 
     def use_skills(self, query: str, *, limit: int = 16) -> Agent:
         """Opt into automatic skill retrieval on future runs."""

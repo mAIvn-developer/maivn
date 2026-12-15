@@ -9,7 +9,7 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast, get_type_hints
 
 from maivn_contracts.artifacts import GeneratedFile, GeneratedFiles
@@ -60,6 +60,8 @@ if TYPE_CHECKING:
     from maivn._internal.models import StreamEvent, ToolMetadata
 
 logger = logging.getLogger(__name__)
+
+_MAX_CONCURRENT_LOCAL_TOOL_TARGETS = 32
 
 _REVISION_INVALID_LINEAGE = 'sdk_dependency_revision_invalid_lineage'
 _REVISION_ROOT_NOT_FAILED = 'sdk_dependency_revision_root_not_failed'
@@ -149,6 +151,73 @@ class _RevisionContext:
     root_call_id: str
 
 
+@dataclass(slots=True)
+class _ToolExecution:
+    """State owned by one authorized SDK tool execution."""
+
+    call: ToolCall
+    tool: ToolMetadata
+    on_started: Callable[[ToolCall], None] | None
+    on_completed: Callable[[ToolCall, ToolOutcomeVariant], None] | None
+    on_hook: Callable[[HookFiring], None] | None
+    revision: _RevisionContext | None = None
+    arguments: dict[str, object] | None = None
+    owned_keys: dict[str, asyncio.Event] = field(default_factory=dict)
+    started: float | None = None
+    private_workspace: bool = False
+    result_bound: bool = False
+
+    @property
+    def revision_requested(self) -> bool:
+        return self.call.lineage.relation == 'dependency_revision'
+
+
+class _TargetExecutionSlots:
+    """Bound active targets and keep cancelled sync workers charged to the limit."""
+
+    def __init__(self) -> None:
+        self.available = asyncio.Semaphore(_MAX_CONCURRENT_LOCAL_TOOL_TARGETS)
+        self._detached: set[asyncio.Task[object]] = set()
+
+    async def dispatch_sync(
+        self,
+        target: Callable[..., object],
+        arguments: Mapping[str, object],
+        on_dispatch: Callable[[], None],
+    ) -> object:
+        await self.available.acquire()
+        detached = False
+        try:
+            on_dispatch()
+            with owning_tool_loop():
+                worker = asyncio.create_task(asyncio.to_thread(target, **arguments))
+            try:
+                result = await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                # A worker thread cannot be stopped. Let the caller cancel
+                # while its permit and late completion stay with the worker.
+                detached = True
+                self._detached.add(worker)
+                worker.add_done_callback(self._settle_detached)
+                raise
+            if inspect.isawaitable(result):
+                return await cast('Awaitable[object]', result)
+            return result
+        finally:
+            if not detached:
+                self.available.release()
+
+    def _settle_detached(self, worker: asyncio.Task[object]) -> None:
+        try:
+            if not worker.cancelled() and worker.exception() is None:
+                result = worker.result()
+                if inspect.iscoroutine(result):
+                    result.close()
+        finally:
+            self._detached.discard(worker)
+            self.available.release()
+
+
 class LocalToolRuntime:
     """Resolve invocation-local SDK callables and dependency arguments."""
 
@@ -195,6 +264,7 @@ class LocalToolRuntime:
         self._completion_events: dict[str, asyncio.Event] = {}
         self._input_result_batches: dict[str, set[tuple[str, str]]] = {}
         self._serialized_locks: dict[int, asyncio.Lock] = {}
+        self._execution_slots = _TargetExecutionSlots()
         self._workspace_values: dict[tuple[int, str | None], PrivateWorkspaceValues] = {}
         self._private_workspace_calls: set[str] = set()
         self._file_sources: dict[str, tuple[bytes | None, ...]] = {}
@@ -333,7 +403,7 @@ class LocalToolRuntime:
             and _has_missing_interrupt_argument(tool, tool_call.arguments)
         )
 
-    async def outcome_for_event(  # noqa: C901, PLR0911, PLR0912, PLR0915 - dependency lifecycle owner.
+    async def outcome_for_event(
         self,
         event: StreamEvent,
         *,
@@ -346,27 +416,38 @@ class LocalToolRuntime:
         ``on_hook`` receives one :class:`HookFiring` per developer callback that
         runs around the call, in the order the callbacks fire.
         """
-        if event.event_type != 'system_tool_start':
+        tool_call = _sdk_tool_start(event)
+        if tool_call is None:
             return None
-        raw_call = event.payload.get('tool_call')
-        if not isinstance(raw_call, Mapping):
-            return None
-        tool_call = ToolCall.model_validate(raw_call)
-        if tool_call.spec_ref.namespace != 'sdk':
-            return None
-
         tool = self._tools.get(tool_call.spec_ref.tool_id)
         if tool is None:
-            started = time.perf_counter()
-            outcome = _error_outcome(
-                tool_call.call_id,
-                started=started,
-                code='unknown_sdk_tool',
-                message=f'SDK tool is not registered: {tool_call.spec_ref.tool_id}',
+            return _report_outcome(
+                tool_call,
+                _error_outcome(
+                    tool_call.call_id,
+                    started=time.perf_counter(),
+                    code='unknown_sdk_tool',
+                    message=f'SDK tool is not registered: {tool_call.spec_ref.tool_id}',
+                ),
+                on_completed,
             )
-            if on_completed is not None:
-                on_completed(tool_call, outcome)
-            return outcome
+        if not self._consume_tool_authorization(tool_call, tool):
+            return _report_outcome(
+                tool_call,
+                _error_outcome(
+                    tool_call.call_id,
+                    started=time.perf_counter(),
+                    code='tool_authorization_required',
+                    message='Privileged tool execution requires authenticated approval.',
+                ),
+                on_completed,
+            )
+        if self.is_deferred_call(tool_call):
+            return None
+        execution = _ToolExecution(tool_call, tool, on_started, on_completed, on_hook)
+        return await self._execute_admitted_tool(execution)
+
+    def _consume_tool_authorization(self, tool_call: ToolCall, tool: ToolMetadata) -> bool:
         labels = registration_safety_labels(tool.metadata)
         approval_keys = {
             self._approval_key(tool_call),
@@ -376,50 +457,12 @@ class LocalToolRuntime:
             approval_keys & self._tool_approvals
         )
         self._tool_approvals.difference_update(approval_keys)
-        denied = (
-            labels.requires_approval and labels.approval_policy != 'allow' and not locally_approved
-        )
-        if denied:
-            outcome = _error_outcome(
-                tool_call.call_id,
-                started=time.perf_counter(),
-                code='tool_authorization_required',
-                message='Privileged tool execution requires authenticated approval.',
-            )
-            if on_completed is not None:
-                on_completed(tool_call, outcome)
-            return outcome
-        if self.is_deferred_call(tool_call):
-            return None
-        revision_requested = tool_call.lineage.relation == 'dependency_revision'
-        revision: _RevisionContext | None = None
-        result_keys = tuple(dict.fromkeys((tool.name, tool_call.spec_ref.tool_id)))
-        completion_events: tuple[asyncio.Event, ...] = ()
-        # Reserved on ARRIVAL, not on completion. Checking `key in self._results` when the
-        # call finishes picks whichever concurrent call returns first, and in a parallel
-        # batch that can be an extra invocation rather than the producer the graph was
-        # planned around. Arrival order is the same order the server bound its own
-        # planned nodes in, so reserving here agrees with it. This runs to completion
-        # without awaiting, so two calls in one batch cannot both win a key.
-        owned_keys: list[str] = []
-        started: float | None = None
-        private_workspace = False
-        arguments: dict[str, object] | None = None
-        target_execution_started = False
+        return not labels.requires_approval or labels.approval_policy == 'allow' or locally_approved
+
+    async def _execute_admitted_tool(self, execution: _ToolExecution) -> ToolOutcomeVariant:
+        tool_call, tool = execution.call, execution.tool
         try:
-            if revision_requested:
-                revision = self._revision_context(tool_call, tool)
-            else:
-                self._begin_input_round(tool_call, tool, result_keys)
-                completion_events = tuple(
-                    self._completion_events.setdefault(key, asyncio.Event()) for key in result_keys
-                )
-                for key in result_keys:
-                    if key not in self._dependency_target_keys:
-                        owned_keys.append(key)
-                    elif key not in self._reserved_keys:
-                        self._reserved_keys.add(key)
-                        owned_keys.append(key)
+            self._admit_result_binding(execution)
             retained = validated_retained_dependencies(
                 tool_call,
                 _tool_dependencies(tool),
@@ -427,203 +470,242 @@ class LocalToolRuntime:
                 private_data=self._private_data,
             )
             arguments = await self._resolved_arguments(
-                tool,
-                tool_call.arguments,
-                revision=revision,
-                retained=retained,
+                tool, tool_call.arguments, revision=execution.revision, retained=retained
             )
-            if revision is not None:
-                self._require_revised_root_dependency(tool_call, tool, arguments, revision)
-            owner = getattr(tool.target, '__self__', None)
-            workspace_check = getattr(owner, 'sdk_private_workspace', None)
+            execution.arguments = arguments
+            if execution.revision is not None:
+                self._require_revised_root_dependency(
+                    tool_call, tool, arguments, execution.revision
+                )
+            raw_result, started = await self._run_tool_with_hooks(execution, arguments)
+            outcome = self._successful_tool_outcome(execution, arguments, raw_result, started)
+            return _report_outcome(tool_call, outcome, execution.on_completed)
+        except asyncio.CancelledError:
+            if not execution.result_bound:
+                self._reserved_keys.difference_update(execution.owned_keys)
+            raise
+        except Exception as exc:  # noqa: BLE001 - callable failures cross the SDK boundary.
+            return self._failed_tool_outcome(execution, exc)
+        finally:
+            if execution.revision is not None:
+                self._revision_claims.discard(
+                    (execution.revision.invocation_id, execution.revision.root_call_id, tool.name)
+                )
+            for completion_event in execution.owned_keys.values():
+                completion_event.set()
 
-            async def assess_workspace() -> None:
-                nonlocal private_workspace
-                if callable(workspace_check):
-                    # Trusted callbacks may acquire a workspace RLock. Run them
-                    # in a worker while retaining this toolset's execution lane.
-                    prior_private = private_workspace
-                    private_workspace = True
-                    selected_check = workspace_check
+    def _admit_result_binding(self, execution: _ToolExecution) -> None:
+        tool_call, tool = execution.call, execution.tool
+        if execution.revision_requested:
+            execution.revision = self._revision_context(tool_call, tool)
+            return
+
+        # Reserve in arrival order before awaiting arguments or tool execution.
+        # The first planned producer owns both the value and its completion signal.
+        keys = tuple(dict.fromkeys((tool.name, tool_call.spec_ref.tool_id)))
+        self._begin_input_round(tool_call, tool, keys)
+        for key in keys:
+            if key in self._dependency_target_keys:
+                if key in self._reserved_keys:
+                    continue
+                self._reserved_keys.add(key)
+            completion = self._completion_events.get(key)
+            if completion is None or completion.is_set():
+                completion = self._completion_events[key] = asyncio.Event()
+            execution.owned_keys[key] = completion
+
+    async def _run_tool_with_hooks(
+        self, execution: _ToolExecution, arguments: dict[str, object]
+    ) -> tuple[object, float]:
+        tool_call, tool = execution.call, execution.tool
+        owner = getattr(tool.target, '__self__', None)
+        workspace_check = getattr(owner, 'sdk_private_workspace', None)
+
+        async def assess_workspace() -> None:
+            if callable(workspace_check):
+                # Trusted callbacks may acquire a workspace RLock. Run them
+                # in a worker while retaining this toolset's execution lane.
+                prior_private = execution.private_workspace
+                execution.private_workspace = True
+                selected_check = workspace_check
+                async with self._execution_slots.available:
                     selected = await inspection_worker(lambda: selected_check(arguments))
-                    private_workspace = (
-                        prior_private or bool(self._private_data) or selected is True
-                    )
-                    if private_workspace:
-                        self._private_workspace_calls.add(tool_call.call_id)
+                execution.private_workspace = (
+                    prior_private or bool(self._private_data) or selected is True
+                )
+                if execution.private_workspace:
+                    self._private_workspace_calls.add(tool_call.call_id)
 
-            started = time.perf_counter()
-            target_execution_started = True
-            if on_started is not None:
-                on_started(tool_call)
-            _fire_execution_hook(
-                tool.before_execute,
-                tool=tool,
-                tool_id=tool_call.spec_ref.tool_id,
-                stage='before',
-                arguments=arguments,
-                on_hook=on_hook,
-            )
-            raw_result = await self._call_target_in_order(
-                tool, arguments, assess_workspace, tool_call
-            )
+        started = execution.started = time.perf_counter()
+        if execution.on_started is not None:
+            execution.on_started(tool_call)
+        _fire_execution_hook(
+            tool.before_execute,
+            tool=tool,
+            tool_id=tool_call.spec_ref.tool_id,
+            stage='before',
+            arguments=arguments,
+            on_hook=execution.on_hook,
+        )
+        raw_result = await self._call_target_in_order(tool, arguments, assess_workspace, tool_call)
+        _fire_execution_hook(
+            tool.after_execute,
+            tool=tool,
+            tool_id=tool_call.spec_ref.tool_id,
+            stage='after',
+            arguments=arguments,
+            result=raw_result,
+            on_hook=execution.on_hook,
+        )
+        return raw_result, started
+
+    def _successful_tool_outcome(
+        self,
+        execution: _ToolExecution,
+        arguments: dict[str, object],
+        raw_result: object,
+        started: float,
+    ) -> OkToolOutcome:
+        tool_call, tool = execution.call, execution.tool
+        self._bind_tool_result(execution, raw_result)
+        self._record_call(tool_call, tool, arguments, error_code=None)
+        if isinstance(raw_result, (GeneratedFile, GeneratedFiles)):
+            self._remember_generated_files(tool_call.call_id, raw_result)
+        result = to_jsonable_python(raw_result)
+        if execution.private_workspace and not isinstance(
+            raw_result, (GeneratedFile, GeneratedFiles)
+        ):
+            result = self._source_values(
+                tool, result if workspace_scope(result) else arguments
+            ).shield(result)
+        return OkToolOutcome(
+            call_id=tool_call.call_id,
+            duration_ms=_duration_ms(started),
+            status='ok',
+            result=result,
+        )
+
+    def _bind_tool_result(self, execution: _ToolExecution, raw_result: object) -> None:
+        tool_call, tool = execution.call, execution.tool
+        if execution.revision is not None:
+            if not isinstance(raw_result, _DecisionToolSkip):
+                branch = execution.revision
+                self._revision_bindings[(branch.invocation_id, branch.root_call_id, tool.name)] = (
+                    _ResultBinding(tool_call.call_id, branch.invocation_id, raw_result)
+                )
+        else:
+            for key in execution.owned_keys:
+                if isinstance(raw_result, _DecisionToolSkip):
+                    self._failures[key] = 'Producer skipped by decision gate'
+                    self._results.pop(key, None)
+                    continue
+                # A successful retry supersedes its earlier failure.
+                self._failures.pop(key, None)
+                self._results[key] = raw_result
+                invocation_id = tool_call.lineage.invocation_id
+                self._base_bindings.setdefault(
+                    (invocation_id, key),
+                    _ResultBinding(tool_call.call_id, invocation_id, raw_result),
+                )
+        execution.result_bound = True
+
+    def _remember_generated_files(
+        self, call_id: str, raw_result: GeneratedFile | GeneratedFiles
+    ) -> None:
+        self._file_output_models[call_id] = (
+            GeneratedFiles if isinstance(raw_result, GeneratedFiles) else GeneratedFile
+        )
+        files = raw_result.files if isinstance(raw_result, GeneratedFiles) else (raw_result,)
+        self._file_sources[call_id] = tuple(
+            source if isinstance(source := getattr(item, '_source_archive', None), bytes) else None
+            for item in files
+        )
+
+    def _failed_tool_outcome(self, execution: _ToolExecution, exc: Exception) -> ErrorToolOutcome:
+        tool_call, tool = execution.call, execution.tool
+        error_code, message = self._tool_failure_details(execution, exc)
+        if execution.started is not None and not isinstance(exc, _HookBlockedCall):
             _fire_execution_hook(
                 tool.after_execute,
                 tool=tool,
                 tool_id=tool_call.spec_ref.tool_id,
                 stage='after',
-                arguments=arguments,
-                result=raw_result,
-                on_hook=on_hook,
+                arguments=tool_call.arguments,
+                error=message,
+                on_hook=execution.on_hook,
             )
-            if not revision_requested:
-                for key in owned_keys:
-                    # A successful retry supersedes the failure its earlier attempt
-                    # recorded. Dependents check failures before results, so a stale
-                    # entry would poison every consumer of this producer forever.
-                    if isinstance(raw_result, _DecisionToolSkip):
-                        self._failures[key] = 'Producer skipped by decision gate'
-                        self._results.pop(key, None)
-                        continue
-                    self._failures.pop(key, None)
-                    self._results[key] = raw_result
-                    self._base_bindings.setdefault(
-                        (tool_call.lineage.invocation_id, key),
-                        _ResultBinding(
-                            call_id=tool_call.call_id,
-                            invocation_id=tool_call.lineage.invocation_id,
-                            result=raw_result,
-                        ),
-                    )
-            elif not isinstance(raw_result, _DecisionToolSkip):
-                branch = cast('_RevisionContext', revision)
-                self._revision_bindings[(branch.invocation_id, branch.root_call_id, tool.name)] = (
-                    _ResultBinding(
-                        call_id=tool_call.call_id,
-                        invocation_id=branch.invocation_id,
-                        result=raw_result,
-                    )
-                )
-            self._record_call(tool_call, tool, arguments, error_code=None)
-            if isinstance(raw_result, (GeneratedFile, GeneratedFiles)):
-                self._file_output_models[tool_call.call_id] = (
-                    GeneratedFiles if isinstance(raw_result, GeneratedFiles) else GeneratedFile
-                )
-                files = (
-                    raw_result.files if isinstance(raw_result, GeneratedFiles) else (raw_result,)
-                )
-                self._file_sources[tool_call.call_id] = tuple(
-                    source
-                    if isinstance(source := getattr(item, '_source_archive', None), bytes)
-                    else None
-                    for item in files
-                )
-            result = to_jsonable_python(raw_result)
-            if private_workspace and not isinstance(raw_result, (GeneratedFile, GeneratedFiles)):
-                result = self._source_values(
-                    tool, result if workspace_scope(result) else arguments
-                ).shield(result)
-            outcome = OkToolOutcome(
-                call_id=tool_call.call_id,
-                duration_ms=_duration_ms(started),
-                status='ok',
-                result=result,
-            )
-            if on_completed is not None:
-                on_completed(tool_call, outcome)
-            return outcome  # noqa: TRY300 - callback must precede the successful return.
-        except Exception as exc:  # noqa: BLE001 - callable failures cross the SDK boundary.
-            message = str(exc) or type(exc).__name__
-            error_code = 'sdk_tool_error'
-            if private_workspace:
-                message = 'Private workspace operation refused'
-                error_code = 'sdk_private_workspace_error'
-                if getattr(type(exc), 'sdk_error_code', None) == 'sdk_composition_reference_error':
-                    error_code = 'sdk_composition_reference_error'
-                    message = (
-                        'Composition reference is unavailable in this workspace. '
-                        'Call compose_artifact for text/tables in this toolset and workspace, '
-                        'or compose_artifact_image for an attached image. '
-                        'Retry with the returned reference.'
-                    )
-            sdk_error_code = getattr(exc, 'sdk_error_code', None)
-            if isinstance(sdk_error_code, str):
-                error_code = sdk_error_code
-            if sdk_error_code == 'sdk_workbook_range_overlap':
-                # This fixed recovery text is safe in ordinary and private custody.
-                # Never carry the exception's range identifiers across the boundary.
-                error_code = 'sdk_workbook_range_overlap'
+        for key in execution.owned_keys:
+            self._failures[key] = message
+        self._reserved_keys.difference_update(execution.owned_keys)
+        outcome = _error_outcome(
+            tool_call.call_id,
+            started=execution.started if execution.started is not None else time.perf_counter(),
+            code=error_code,
+            message=message,
+            retryable=getattr(type(exc), 'sdk_retryable', False) is True,
+        )
+        if not execution.revision_requested or tool_call.call_id not in self._calls:
+            self._record_call(tool_call, tool, execution.arguments, error_code=error_code)
+        _report_outcome(tool_call, outcome, execution.on_completed)
+        return outcome
+
+    def _tool_failure_details(self, execution: _ToolExecution, exc: Exception) -> tuple[str, str]:
+        tool_call, tool = execution.call, execution.tool
+        message = str(exc) or type(exc).__name__
+        error_code = 'sdk_tool_error'
+        if execution.private_workspace:
+            message = 'Private workspace operation refused'
+            error_code = 'sdk_private_workspace_error'
+            if getattr(type(exc), 'sdk_error_code', None) == 'sdk_composition_reference_error':
+                error_code = 'sdk_composition_reference_error'
                 message = (
-                    'The new range overlaps an existing range. Read the workbook, '
-                    'update the existing range using its exact range_id and start_cell '
-                    'with a replacement composition, or choose unused cells.'
+                    'Composition reference is unavailable in this workspace. '
+                    'Call compose_artifact for text/tables in this toolset and workspace, '
+                    'or compose_artifact_image for an attached image. '
+                    'Retry with the returned reference.'
                 )
-            blocked = isinstance(exc, _HookBlockedCall)
-            if blocked:
-                # The hook saw resolved arguments, so with private data bound to
-                # this call its reason may echo a private value. Fixed text then,
-                # mirroring the private-workspace rule above.
-                error_code = TOOL_BLOCKED_BY_HOOK
-                message = (
-                    _BLOCKED_PRIVATE_MESSAGE
-                    if self._hook_may_see_private_values(tool, tool_call)
-                    else f'Tool call blocked by a before_execute hook: {exc}'
-                )
-            if isinstance(exc, ValidationError):
-                # Locations and rule types only: str(ValidationError) echoes the
-                # offending input values (`input_value=...`), and this outcome
-                # travels beyond the developer's process. The dedicated code marks
-                # the message value-free so downstream projections may carry it.
-                error_code = 'sdk_tool_validation_error'
-                message = _validation_summary(exc)
-                # PARALLEL-BENCHMARK-NOTE(2026-08-16): keep invalid structured-tool
-                # calls diagnosable without logging arguments or Pydantic's input values.
-                # The v2 Studio benchmark exposed a repeat loop that otherwise retained
-                # only `sdk_tool_error`, making every retry indistinguishable.
-                logger.warning(
-                    'SDK tool validation failed tool=%s errors=%s',
-                    tool.name,
-                    [
-                        {'location': tuple(item['loc']), 'type': item['type']}
-                        for item in exc.errors(include_input=False, include_url=False)
-                    ],
-                )
-            if target_execution_started and not blocked:
-                _fire_execution_hook(
-                    tool.after_execute,
-                    tool=tool,
-                    tool_id=tool_call.spec_ref.tool_id,
-                    stage='after',
-                    arguments=tool_call.arguments,
-                    error=message,
-                    on_hook=on_hook,
-                )
-            if not revision_requested:
-                for key in result_keys:
-                    self._failures[key] = message
-            # Release what this call reserved: it produced nothing, and a retry has to be
-            # able to fill the key. Holding it would leave every consumer of this
-            # producer permanently unfeedable.
-            self._reserved_keys.difference_update(owned_keys)
-            outcome = _error_outcome(
-                tool_call.call_id,
-                started=started if started is not None else time.perf_counter(),
-                code=error_code,
-                message=message,
-                retryable=getattr(type(exc), 'sdk_retryable', False) is True,
+        sdk_error_code = getattr(exc, 'sdk_error_code', None)
+        if isinstance(sdk_error_code, str):
+            error_code = sdk_error_code
+        if sdk_error_code == 'sdk_workbook_range_overlap':
+            # This fixed recovery text is safe in ordinary and private custody.
+            # Never carry the exception's range identifiers across the boundary.
+            error_code = 'sdk_workbook_range_overlap'
+            message = (
+                'The new range overlaps an existing range. Read the workbook, '
+                'update the existing range using its exact range_id and start_cell '
+                'with a replacement composition, or choose unused cells.'
             )
-            if not revision_requested or tool_call.call_id not in self._calls:
-                self._record_call(tool_call, tool, arguments, error_code=error_code)
-            if on_completed is not None:
-                on_completed(tool_call, outcome)
-            return outcome
-        finally:
-            if revision is not None:
-                self._revision_claims.discard(
-                    (revision.invocation_id, revision.root_call_id, tool.name)
-                )
-            for completion_event in completion_events:
-                completion_event.set()
+        if isinstance(exc, _HookBlockedCall):
+            # The hook saw resolved arguments, so with private data bound to
+            # this call its reason may echo a private value. Fixed text then,
+            # mirroring the private-workspace rule above.
+            error_code = TOOL_BLOCKED_BY_HOOK
+            message = (
+                _BLOCKED_PRIVATE_MESSAGE
+                if self._hook_may_see_private_values(tool, tool_call)
+                else f'Tool call blocked by a before_execute hook: {exc}'
+            )
+        if isinstance(exc, ValidationError):
+            # Locations and rule types only: str(ValidationError) echoes the
+            # offending input values (`input_value=...`), and this outcome
+            # travels beyond the developer's process. The dedicated code marks
+            # the message value-free so downstream projections may carry it.
+            error_code = 'sdk_tool_validation_error'
+            message = _validation_summary(exc)
+            # PARALLEL-BENCHMARK-NOTE(2026-08-16): keep invalid structured-tool
+            # calls diagnosable without logging arguments or Pydantic's input values.
+            # The v2 Studio benchmark exposed a repeat loop that otherwise retained
+            # only `sdk_tool_error`, making every retry indistinguishable.
+            logger.warning(
+                'SDK tool validation failed tool=%s errors=%s',
+                tool.name,
+                [
+                    {'location': tuple(item['loc']), 'type': item['type']}
+                    for item in exc.errors(include_input=False, include_url=False)
+                ],
+            )
+        return error_code, message
 
     def _begin_input_round(self, call: ToolCall, tool: ToolMetadata, keys: Sequence[str]) -> None:
         """Replace an answer for a later model decision, never for a sibling call.
@@ -658,6 +740,11 @@ class LocalToolRuntime:
     ) -> object:
         """Keep opted-in stateful toolsets ordered before entering worker threads."""
         inspection_started = False
+        target_started = False
+
+        def target_dispatch_started() -> None:
+            nonlocal target_started
+            target_started = True
 
         def owner_dispatch_started() -> None:
             nonlocal inspection_started
@@ -669,7 +756,13 @@ class LocalToolRuntime:
             try:
 
                 async def dispatch() -> object:
-                    return await _call_target(tool, arguments, private_data=self._private_data)
+                    return await _call_target(
+                        tool,
+                        arguments,
+                        private_data=self._private_data,
+                        execution_slots=self._execution_slots,
+                        on_dispatch=target_dispatch_started,
+                    )
 
                 return await dispatch_owner_inspection(
                     tool,
@@ -700,16 +793,16 @@ class LocalToolRuntime:
             try:
                 return await asyncio.shield(running)
             except asyncio.CancelledError:
-                if inspection_started:
-                    # Async review receives cancellation. Its owned snapshot workers
-                    # join before the same serialized lane can release.
+                if inspection_started or not target_started:
+                    # Cancel a queued target or async review. Its owned snapshot
+                    # workers join before the same serialized lane can release.
                     running.cancel()
                 # A sync worker cannot be cancelled once started. Keep its lane
                 # until it exits so a subsequent edit cannot race a hidden writer.
                 while not running.done():
                     try:
                         await asyncio.shield(running)
-                    except asyncio.CancelledError:  # noqa: PERF203 - repeated cancellation must not unlock a running writer.
+                    except asyncio.CancelledError:
                         continue
                     except Exception:  # noqa: BLE001 - original cancellation owns the result.
                         break
@@ -993,6 +1086,26 @@ class LocalToolRuntime:
         )
 
 
+def _sdk_tool_start(event: StreamEvent) -> ToolCall | None:
+    if event.event_type != 'system_tool_start':
+        return None
+    raw_call = event.payload.get('tool_call')
+    if not isinstance(raw_call, Mapping):
+        return None
+    call = ToolCall.model_validate(raw_call)
+    return call if call.spec_ref.namespace == 'sdk' else None
+
+
+def _report_outcome(
+    call: ToolCall,
+    outcome: ToolOutcomeVariant,
+    on_completed: Callable[[ToolCall, ToolOutcomeVariant], None] | None,
+) -> ToolOutcomeVariant:
+    if on_completed is not None:
+        on_completed(call, outcome)
+    return outcome
+
+
 def _dependency_result_key(
     dependency: ToolDependency,
     *,
@@ -1146,10 +1259,14 @@ async def _call_target(
     arguments: Mapping[str, object],
     *,
     private_data: Mapping[str, object],
+    execution_slots: _TargetExecutionSlots,
+    on_dispatch: Callable[[], None],
 ) -> object:
     target = tool.target
     if inspect.isclass(target) and issubclass(target, BaseModel):
-        return validate_private_models(target, arguments, private_data)
+        async with execution_slots.available:
+            on_dispatch()
+            return validate_private_models(target, arguments, private_data)
     managed = bool(validate_decision_dependencies(target))
     if dependency_arg_names(target) & arguments.keys():
         message = 'Decision dependency arguments cannot be supplied by the caller'
@@ -1164,15 +1281,13 @@ async def _call_target(
     }
 
     async def dispatch(prepared: Mapping[str, object]) -> object:
-        if managed:
+        # The caller's decision DAG resolves before a target acquires a permit.
+        owns_sync_worker = managed or tool.metadata.get('serialize_calls') is True
+        if not owns_sync_worker and not inspect.iscoroutinefunction(target):
+            return await execution_slots.dispatch_sync(target, prepared, on_dispatch)
+        async with execution_slots.available:
+            on_dispatch()
             return await dispatch_decision_target(target, prepared)
-        if inspect.iscoroutinefunction(target):
-            return await target(**prepared)
-        with owning_tool_loop():
-            result = await asyncio.to_thread(target, **prepared)
-        if inspect.isawaitable(result):
-            return await cast('Awaitable[object]', result)
-        return result
 
     outcome = await execute_decision_call(target, arguments, dispatch)
     if outcome.status == 'skipped':

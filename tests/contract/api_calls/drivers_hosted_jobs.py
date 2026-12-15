@@ -1,5 +1,7 @@
 """Drive the explicit bounded job API through the real public SDK client."""
 
+import asyncio
+
 from maivn_contracts.scenarios import ScenarioAgentBinding
 
 from maivn import HostedJobOptions, RunOptions
@@ -46,7 +48,9 @@ async def run_hosted_jobs(api: FakeApi) -> None:
         '/v1/jobs/' + session_id,
         Reply(json={**reply, 'state': 'completed', 'terminal_reason': 'completed'}),
     )
-    await client.jobs.async_wait(job.session_id, timeout=5, poll_interval=0.01)
+    # Bound the driver from the outside. The recorder sees the public caller
+    # even when a timed wait would poll in a separate task.
+    await asyncio.wait_for(client.jobs.async_wait(job.session_id, poll_interval=0.01), timeout=5)
 
 
 DRIVERS = (run_hosted_jobs,)

@@ -1121,3 +1121,64 @@ def test_a_function_tool_completion_without_a_result_adds_no_result_event() -> N
     events = _bridge(_tool('executing'), _tool('completed'))
 
     assert [kind for kind, _ in events if kind == 'system_tool_complete'] == []
+
+
+@pytest.mark.parametrize(
+    ('event_name', 'tool_type', 'status', 'expected'),
+    [
+        ('tool_event', 'func', 'completed', ['tool_event', 'system_tool_complete']),
+        ('tool_event', 'func', 'failed', ['tool_event']),
+        ('tool_event', 'model', 'completed', ['tool_event']),
+        ('tool_event', 'system', 'completed', ['system_tool_complete']),
+        ('tool_event', 'system', 'failed', ['tool_event']),
+        ('system_tool_complete', 'system', 'completed', ['system_tool_complete']),
+        ('system_tool_error', 'system', 'failed', ['tool_event']),
+    ],
+)
+def test_bridge_tool_timing_preserves_existing_packet_order(
+    event_name: str, tool_type: str, status: str, expected: list[str]
+) -> None:
+    """Every existing tool completion packet carries the original timing."""
+    duration_ms = 23
+    payload = {
+        'event_name': event_name,
+        'tool': {
+            'id': 'timed-call',
+            'name': 'lookup',
+            'status': status,
+            'type': tool_type,
+            'duration_ms': duration_ms,
+            'result': {'ok': True},
+        },
+    }
+    events = _bridge(_event(payload))
+    assert [name for name, _ in events] == expected
+    for _, data in events:
+        assert data['duration_ms'] == duration_ms
+        assert cast('dict[str, object]', data['tool'])['duration_ms'] == duration_ms
+
+
+def test_forwarded_tool_timing_does_not_expose_private_key_metadata() -> None:
+    """Timing reaches frontend-safe history without adding any private key metadata."""
+
+    async def _script() -> list[dict[str, object]]:
+        bridge = EventBridge('s-timed', schema_validation='off', audience='frontend_safe')
+        event = _event(
+            {
+                'event_name': 'tool_event',
+                'private_data_keys': ['synthetic-caller-held-key'],
+                'tool': {
+                    'id': 'call-timed',
+                    'name': 'lookup',
+                    'status': 'completed',
+                    'duration_ms': 0,
+                },
+            }
+        )
+        await forward_normalized_event(event, bridge=bridge)
+        return [cast('dict[str, object]', packet['data']) for packet in bridge.get_history()]
+
+    (data,) = asyncio.run(_script())
+    assert data['duration_ms'] == 0
+    assert data['private_data_keys'] == []
+    assert 'synthetic-caller-held-key' not in repr(data)

@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.3.0] - 2026-12-13
+
+### Fixed
+
+- An explicit response model now stays pinned across SDK call paths, including
+  when the model is set on the client. Auto requests still use automatic routing.
+
+### Changed
+
+- SDK 3.3.0 requires Python 3.11 or newer. Recreate older virtual environments
+  before upgrading Studio and Tools alongside the SDK.
+
+### Security
+
+- The event bridge uses Python’s standard JSON encoder and no longer requires
+  `orjson`. Non-finite numbers still become `null`, and unencodable events
+  keep their identifiers so clients can resume a stream.
+
 ## [3.2.0] - 2026-12-05
 
 ### Added

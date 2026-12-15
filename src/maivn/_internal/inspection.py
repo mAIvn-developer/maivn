@@ -376,7 +376,7 @@ async def inspection_worker(callback: Callable[[], object]) -> object:
         while not task.done():
             try:
                 await asyncio.shield(task)
-            except asyncio.CancelledError:  # noqa: PERF203 - repeated cancellation must still drain the owned worker.
+            except asyncio.CancelledError:
                 continue
             except Exception:  # noqa: BLE001 - drain worker failure while preserving caller cancellation.
                 break

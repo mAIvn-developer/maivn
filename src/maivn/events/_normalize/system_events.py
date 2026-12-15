@@ -28,18 +28,10 @@ def handle_system_tool_start_event(
     options: NormalizationOptions,
 ) -> list[JsonObject]:
     tool_call = coerce_mapping(payload.get('tool_call'))
-    spec_ref = coerce_mapping(tool_call.get('spec_ref'))
-    registered_tool_id = clean_text(spec_ref.get('tool_id'))
     raw_tool_name = clean_text(payload.get('tool_name'))
-    metadata = (
-        options.tool_metadata_map.get(registered_tool_id)
-        if registered_tool_id and options.tool_metadata_map
-        else None
-    )
-    if metadata is None and raw_tool_name and options.tool_metadata_map:
-        metadata = options.tool_metadata_map.get(raw_tool_name)
-    metadata_name = clean_text(metadata.get('tool_name')) if isinstance(metadata, dict) else None
-    metadata_type = clean_text(metadata.get('tool_type')) if isinstance(metadata, dict) else None
+    metadata = _start_tool_metadata(tool_call, raw_tool_name, options.tool_metadata_map)
+    metadata_name = clean_text(metadata.get('tool_name'))
+    metadata_type = clean_text(metadata.get('tool_type'))
     tool_name = raw_tool_name or metadata_name or 'system_tool'
     # Shared with hook targeting: a hook firing that attaches to this tool's
     # card must resolve the same id, so the precedence lives in one place.
@@ -53,14 +45,6 @@ def handle_system_tool_start_event(
     args = coerce_mapping(payload.get('params'))
     if not args:
         args = coerce_mapping(tool_call.get('arguments')) or coerce_mapping(tool_call.get('args'))
-    raw_private_data_keys = payload.get('private_data_keys')
-    if not raw_private_data_keys and isinstance(metadata, dict):
-        raw_private_data_keys = metadata.get('private_data_keys')
-    private_data_keys = (
-        [key for key in raw_private_data_keys if isinstance(key, str) and key]
-        if isinstance(raw_private_data_keys, list)
-        else []
-    )
     state.started_system_tools[tool_id] = tool_type
     return [
         build_tool_event_payload(
@@ -71,10 +55,40 @@ def handle_system_tool_start_event(
             agent_name=agent_name,
             swarm_name=swarm_name,
             tool_type=tool_type,
-            private_data_keys=private_data_keys,
+            private_data_keys=_start_private_data_keys(payload, metadata),
             **options.participant_kwargs(),
         )
     ]
+
+
+def _start_tool_metadata(
+    tool_call: JsonObject, raw_tool_name: str | None, metadata_map: dict[str, JsonObject] | None
+) -> JsonObject:
+    if not metadata_map:
+        return {}
+    spec_ref = coerce_mapping(tool_call.get('spec_ref'))
+    registered_tool_id = clean_text(spec_ref.get('tool_id'))
+    metadata = metadata_map.get(registered_tool_id) if registered_tool_id else None
+    if metadata is None and raw_tool_name:
+        metadata = metadata_map.get(raw_tool_name)
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def _start_private_data_keys(payload: JsonObject, metadata: JsonObject) -> list[str]:
+    raw_keys = payload.get('private_data_keys') or metadata.get('private_data_keys')
+    return (
+        [key for key in raw_keys if isinstance(key, str) and key]
+        if isinstance(raw_keys, list)
+        else []
+    )
+
+
+def _stream_tool_id(payload: JsonObject) -> str | None:
+    return (
+        clean_text(payload.get('assignment_id'))
+        or clean_text(payload.get('tool_id'))
+        or clean_text(payload.get('correlation_id'))
+    )
 
 
 def handle_system_tool_chunk_event(
@@ -84,11 +98,7 @@ def handle_system_tool_chunk_event(
 ) -> list[JsonObject]:
     if clean_text(payload.get('stage')) == _CYCLE_STAGE:
         return _cycle_marker(payload, options)
-    tool_id = (
-        clean_text(payload.get('assignment_id'))
-        or clean_text(payload.get('tool_id'))
-        or clean_text(payload.get('correlation_id'))
-    )
+    tool_id = _stream_tool_id(payload)
     if tool_id is None and len(state.started_system_tools) == 1:
         tool_id = next(iter(state.started_system_tools))
     tool_id = tool_id or 'system_tool'
@@ -113,13 +123,7 @@ def handle_system_tool_complete_event(
     outcome = coerce_mapping(payload.get('outcome'))
     state.last_tool_result = coerce_mapping(payload.get('result', outcome.get('result'))) or None
     tool_name = clean_text(payload.get('tool_name')) or 'system_tool'
-    tool_id = (
-        clean_text(payload.get('assignment_id'))
-        or clean_text(payload.get('tool_id'))
-        or clean_text(payload.get('correlation_id'))
-        or clean_text(outcome.get('call_id'))
-        or tool_name
-    )
+    tool_id = _stream_tool_id(payload) or clean_text(outcome.get('call_id')) or tool_name
     result = payload.get('result', outcome.get('result'))
     if _already_finished(tool_id, state, with_result=result is not None):
         return []
@@ -266,13 +270,7 @@ def handle_system_tool_error_event(
 ) -> list[JsonObject]:
     outcome = coerce_mapping(payload.get('outcome'))
     tool_name = clean_text(payload.get('tool_name')) or 'system_tool'
-    tool_id = (
-        clean_text(payload.get('assignment_id'))
-        or clean_text(payload.get('tool_id'))
-        or clean_text(payload.get('correlation_id'))
-        or clean_text(outcome.get('call_id'))
-        or tool_name
-    )
+    tool_id = _stream_tool_id(payload) or clean_text(outcome.get('call_id')) or tool_name
     if _already_finished(tool_id, state):
         return []
     tool_type = _finished_tool_type(tool_id, tool_name, state, options)

@@ -5,7 +5,11 @@ from __future__ import annotations
 import inspect
 from typing import TYPE_CHECKING, Protocol, cast
 
-from maivn.events._forwarding.payload import EventPayload, coerce_mapping, normalized_text
+from maivn.events._forwarding.payload import (
+    EventPayload,
+    extract_assignment_payload,
+    extract_enrichment_payload,
+)
 
 if TYPE_CHECKING:
     from maivn.events._forwarding.state import NormalizedEventForwardingState
@@ -52,40 +56,21 @@ def forward_agent_assignment(
         return
     report_agent_assignment = cast('AgentAssignmentCallback', callback)
 
-    assignment_id = normalized_text(payload.get('assignment_id')) or normalized_text(
-        event.assignment.id if event.assignment is not None else None
-    )
-    agent_name = normalized_text(payload.get('agent_name')) or normalized_text(
-        event.assignment.agent_name if event.assignment is not None else None
-    )
-    status = normalized_text(payload.get('status')) or normalized_text(
-        event.assignment.status if event.assignment is not None else None
-    )
-    swarm_name = normalized_text(payload.get('swarm_name')) or normalized_text(
-        event.assignment.swarm_name if event.assignment is not None else None
-    )
-    error = normalized_text(payload.get('error')) or normalized_text(
-        event.assignment.error if event.assignment is not None else None
-    )
-    result = payload.get(
-        'result',
-        cast('object', event.assignment.result) if event.assignment is not None else None,
-    )
-
-    if not agent_name or not status:
+    assignment = extract_assignment_payload(event, payload=payload)
+    if assignment is None:
         return
 
     kwargs: dict[str, object] = {
-        'agent_name': agent_name,
-        'status': status,
-        'assignment_id': assignment_id or f'agent:{agent_name}',
-        'swarm_name': swarm_name,
-        'error': error,
-        'result': result,
+        'agent_name': assignment.agent_name,
+        'status': assignment.status,
+        'assignment_id': assignment.assignment_id or f'agent:{assignment.agent_name}',
+        'swarm_name': assignment.swarm_name,
+        'error': assignment.error,
+        'result': assignment.result,
     }
     if _supports_assignment_final_output(reporter, state=state):
-        kwargs['use_as_final_output'] = payload.get('use_as_final_output') is True
-    if payload.get('is_subagent') is True and _supports_assignment_keyword(reporter, 'is_subagent'):
+        kwargs['use_as_final_output'] = assignment.use_as_final_output
+    if assignment.is_subagent and _supports_assignment_keyword(reporter, 'is_subagent'):
         kwargs['is_subagent'] = True
     cast('EnrichmentCallback', report_agent_assignment)(**kwargs)
 
@@ -129,56 +114,34 @@ def forward_enrichment(
     reporter: object,
     state: NormalizedEventForwardingState,
 ) -> None:
-    enrichment = event.enrichment
-    scope = event.scope
-    phase = normalized_text(payload.get('phase')) or normalized_text(
-        enrichment.phase if enrichment is not None else None
-    )
-    message = normalized_text(payload.get('message')) or normalized_text(
-        enrichment.message if enrichment is not None else None
-    )
-    if not phase:
+    enrichment = extract_enrichment_payload(event, payload=payload)
+    if enrichment is None:
         return
 
     enrichment_callback = getattr(reporter, 'report_enrichment', None)
     if not callable(enrichment_callback):
         phase_change_callback = getattr(reporter, 'report_phase_change', None)
         if callable(phase_change_callback):
-            cast('PhaseChangeCallback', phase_change_callback)(phase)
+            cast('PhaseChangeCallback', phase_change_callback)(enrichment.phase)
         return
     report_enrichment = cast('EnrichmentCallback', enrichment_callback)
 
-    scope_id = normalized_text(payload.get('scope_id')) or normalized_text(
-        scope.id if scope is not None else None
-    )
-    scope_name = normalized_text(payload.get('scope_name')) or normalized_text(
-        scope.name if scope is not None else None
-    )
-    scope_type = normalized_text(payload.get('scope_type')) or normalized_text(
-        scope.type if scope is not None else None
-    )
-    memory = coerce_mapping(payload.get('memory')) or coerce_mapping(
-        cast('object', enrichment.memory) if enrichment is not None else None
-    )
-    redaction = coerce_mapping(payload.get('redaction')) or coerce_mapping(
-        cast('object', enrichment.redaction) if enrichment is not None else None
-    )
     supports_scope, supports_memory, supports_redaction = _enrichment_support(
         reporter,
         state=state,
     )
     kwargs: dict[str, object] = {
-        'phase': phase,
-        'message': message or phase,
+        'phase': enrichment.phase,
+        'message': enrichment.message,
     }
     if supports_scope:
-        kwargs['scope_id'] = scope_id
-        kwargs['scope_name'] = scope_name
-        kwargs['scope_type'] = scope_type
-    if supports_memory and memory is not None:
-        kwargs['memory'] = memory
-    if supports_redaction and redaction is not None:
-        kwargs['redaction'] = redaction
+        kwargs['scope_id'] = enrichment.scope_id
+        kwargs['scope_name'] = enrichment.scope_name
+        kwargs['scope_type'] = enrichment.scope_type
+    if supports_memory and enrichment.memory is not None:
+        kwargs['memory'] = enrichment.memory
+    if supports_redaction and enrichment.redaction is not None:
+        kwargs['redaction'] = enrichment.redaction
     report_enrichment(**kwargs)
 
 

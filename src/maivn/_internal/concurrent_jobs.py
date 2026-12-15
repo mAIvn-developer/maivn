@@ -10,7 +10,6 @@ Not a subclass of `PlanLimitExceededError`: every retry predicate asks
 `is_plan_limit_error` to decide "never retry", and this refusal must stay
 retryable.
 
-3.10-compatible on purpose (SDK floor).
 """
 
 from __future__ import annotations
