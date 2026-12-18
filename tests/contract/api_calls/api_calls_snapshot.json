@@ -2083,6 +2083,23 @@
    "driver": "trigger_sources",
    "enumerated": [],
    "method": "GET",
+   "path": "/v1/scenarios/scn-sdk-1c46b08149181bd36446b8527f4fcc9d",
+   "query": [],
+   "reads": [
+    "code",
+    "context",
+    "detail",
+    "fields",
+    "retry_after"
+   ],
+   "response": "json",
+   "status": 404
+  },
+  {
+   "body": null,
+   "driver": "trigger_sources",
+   "enumerated": [],
+   "method": "GET",
    "path": "/v1/scenarios/scn-sdk-2bd043cf6467352007df8947cb7ba235",
    "query": [],
    "reads": [
@@ -2168,6 +2185,40 @@
    "driver": "trigger_sources",
    "enumerated": [],
    "method": "GET",
+   "path": "/v1/scenarios/scn-sdk-57555cf235e9470f0aefc26b63fc9355",
+   "query": [],
+   "reads": [
+    "code",
+    "context",
+    "detail",
+    "fields",
+    "retry_after"
+   ],
+   "response": "json",
+   "status": 404
+  },
+  {
+   "body": null,
+   "driver": "trigger_sources",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/scenarios/scn-sdk-60603abcb4f86298bae48f6003b3326f",
+   "query": [],
+   "reads": [
+    "code",
+    "context",
+    "detail",
+    "fields",
+    "retry_after"
+   ],
+   "response": "json",
+   "status": 404
+  },
+  {
+   "body": null,
+   "driver": "trigger_sources",
+   "enumerated": [],
+   "method": "GET",
    "path": "/v1/scenarios/scn-sdk-6357074247e93cf6e24881eeb6845bd7",
    "query": [],
    "reads": [
@@ -2203,6 +2254,40 @@
    "enumerated": [],
    "method": "GET",
    "path": "/v1/scenarios/scn-sdk-6bee391f0b1ee9e0411e7ec9fe174813",
+   "query": [],
+   "reads": [
+    "code",
+    "context",
+    "detail",
+    "fields",
+    "retry_after"
+   ],
+   "response": "json",
+   "status": 404
+  },
+  {
+   "body": null,
+   "driver": "trigger_sources",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/scenarios/scn-sdk-70f7083ff23f230e6791375d81301da3",
+   "query": [],
+   "reads": [
+    "code",
+    "context",
+    "detail",
+    "fields",
+    "retry_after"
+   ],
+   "response": "json",
+   "status": 404
+  },
+  {
+   "body": null,
+   "driver": "trigger_sources",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/scenarios/scn-sdk-7f3be6443ce92e963bc06bea80c29a20",
    "query": [],
    "reads": [
     "code",
@@ -2305,6 +2390,57 @@
    "enumerated": [],
    "method": "GET",
    "path": "/v1/scenarios/scn-sdk-b701b2a64b9e26617f9f9c40f543b382",
+   "query": [],
+   "reads": [
+    "code",
+    "context",
+    "detail",
+    "fields",
+    "retry_after"
+   ],
+   "response": "json",
+   "status": 404
+  },
+  {
+   "body": null,
+   "driver": "trigger_sources",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/scenarios/scn-sdk-c7d584e29089a95cc0b3e02f2d344c15",
+   "query": [],
+   "reads": [
+    "code",
+    "context",
+    "detail",
+    "fields",
+    "retry_after"
+   ],
+   "response": "json",
+   "status": 404
+  },
+  {
+   "body": null,
+   "driver": "trigger_sources",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/scenarios/scn-sdk-cd48a4a299195471521096b905688ad2",
+   "query": [],
+   "reads": [
+    "code",
+    "context",
+    "detail",
+    "fields",
+    "retry_after"
+   ],
+   "response": "json",
+   "status": 404
+  },
+  {
+   "body": null,
+   "driver": "trigger_sources",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/scenarios/scn-sdk-d081eb4464f0a33ebbd811c2aa011400",
    "query": [],
    "reads": [
     "code",
@@ -3061,6 +3197,50 @@
     "trigger_id": "string",
     "trigger_options": "null",
     "trigger_source": {
+     "condition": "string",
+     "deadline_seconds": "integer",
+     "fire_when": "string",
+     "kind": "string",
+     "phase": "string"
+    }
+   },
+   "driver": "trigger_sources",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/scenarios",
+   "query": [],
+   "reads": [
+    "scenario",
+    "scenario.scenario",
+    "scenario.scenario.project_id",
+    "scenario.scenario.scenario_id",
+    "scenario.trigger",
+    "scenario.trigger.trigger_id"
+   ],
+   "response": "json",
+   "status": 201
+  },
+  {
+   "body": {
+    "agent": {
+     "agent_id": "string",
+     "version": "integer"
+    },
+    "name": "string",
+    "output_binding": {
+     "kind": "string"
+    },
+    "scenario_id": "string",
+    "trigger_binding": {
+     "kind": "string",
+     "messages": [
+      "string"
+     ]
+    },
+    "trigger_filter": "null",
+    "trigger_id": "string",
+    "trigger_options": "null",
+    "trigger_source": {
      "connection_id": "string",
      "event_type": "string",
      "kind": "string",
@@ -3567,6 +3747,264 @@
     "trigger_options": "null",
     "trigger_source": {
      "connection_id": "string",
+     "event_type": "string",
+     "kind": "string",
+     "phase": "string"
+    }
+   },
+   "driver": "trigger_sources",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/scenarios",
+   "query": [],
+   "reads": [
+    "scenario",
+    "scenario.scenario",
+    "scenario.scenario.project_id",
+    "scenario.scenario.scenario_id",
+    "scenario.trigger",
+    "scenario.trigger.trigger_id"
+   ],
+   "response": "json",
+   "status": 201
+  },
+  {
+   "body": {
+    "agent": {
+     "agent_id": "string",
+     "version": "integer"
+    },
+    "name": "string",
+    "output_binding": {
+     "kind": "string"
+    },
+    "scenario_id": "string",
+    "trigger_binding": {
+     "kind": "string",
+     "messages": [
+      "string"
+     ]
+    },
+    "trigger_filter": "null",
+    "trigger_id": "string",
+    "trigger_options": "null",
+    "trigger_source": {
+     "connection_id": "string",
+     "event_type": "string",
+     "kind": "string",
+     "phase": "string"
+    }
+   },
+   "driver": "trigger_sources",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/scenarios",
+   "query": [],
+   "reads": [
+    "scenario",
+    "scenario.scenario",
+    "scenario.scenario.project_id",
+    "scenario.scenario.scenario_id",
+    "scenario.trigger",
+    "scenario.trigger.trigger_id"
+   ],
+   "response": "json",
+   "status": 201
+  },
+  {
+   "body": {
+    "agent": {
+     "agent_id": "string",
+     "version": "integer"
+    },
+    "name": "string",
+    "output_binding": {
+     "kind": "string"
+    },
+    "scenario_id": "string",
+    "trigger_binding": {
+     "kind": "string",
+     "messages": [
+      "string"
+     ]
+    },
+    "trigger_filter": "null",
+    "trigger_id": "string",
+    "trigger_options": "null",
+    "trigger_source": {
+     "connection_id": "string",
+     "event_type": "string",
+     "kind": "string",
+     "phase": "string"
+    }
+   },
+   "driver": "trigger_sources",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/scenarios",
+   "query": [],
+   "reads": [
+    "scenario",
+    "scenario.scenario",
+    "scenario.scenario.project_id",
+    "scenario.scenario.scenario_id",
+    "scenario.trigger",
+    "scenario.trigger.trigger_id"
+   ],
+   "response": "json",
+   "status": 201
+  },
+  {
+   "body": {
+    "agent": {
+     "agent_id": "string",
+     "version": "integer"
+    },
+    "name": "string",
+    "output_binding": {
+     "kind": "string"
+    },
+    "scenario_id": "string",
+    "trigger_binding": {
+     "kind": "string",
+     "messages": [
+      "string"
+     ]
+    },
+    "trigger_filter": "null",
+    "trigger_id": "string",
+    "trigger_options": "null",
+    "trigger_source": {
+     "connection_id": "string",
+     "event_type": "string",
+     "kind": "string",
+     "phase": "string"
+    }
+   },
+   "driver": "trigger_sources",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/scenarios",
+   "query": [],
+   "reads": [
+    "scenario",
+    "scenario.scenario",
+    "scenario.scenario.project_id",
+    "scenario.scenario.scenario_id",
+    "scenario.trigger",
+    "scenario.trigger.trigger_id"
+   ],
+   "response": "json",
+   "status": 201
+  },
+  {
+   "body": {
+    "agent": {
+     "agent_id": "string",
+     "version": "integer"
+    },
+    "name": "string",
+    "output_binding": {
+     "kind": "string"
+    },
+    "scenario_id": "string",
+    "trigger_binding": {
+     "kind": "string",
+     "messages": [
+      "string"
+     ]
+    },
+    "trigger_filter": "null",
+    "trigger_id": "string",
+    "trigger_options": "null",
+    "trigger_source": {
+     "connection_id": "string",
+     "event_type": "string",
+     "kind": "string",
+     "phase": "string"
+    }
+   },
+   "driver": "trigger_sources",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/scenarios",
+   "query": [],
+   "reads": [
+    "scenario",
+    "scenario.scenario",
+    "scenario.scenario.project_id",
+    "scenario.scenario.scenario_id",
+    "scenario.trigger",
+    "scenario.trigger.trigger_id"
+   ],
+   "response": "json",
+   "status": 201
+  },
+  {
+   "body": {
+    "agent": {
+     "agent_id": "string",
+     "version": "integer"
+    },
+    "name": "string",
+    "output_binding": {
+     "kind": "string"
+    },
+    "scenario_id": "string",
+    "trigger_binding": {
+     "kind": "string",
+     "messages": [
+      "string"
+     ]
+    },
+    "trigger_filter": "null",
+    "trigger_id": "string",
+    "trigger_options": "null",
+    "trigger_source": {
+     "connection_id": "string",
+     "event_type": "string",
+     "kind": "string",
+     "phase": "string"
+    }
+   },
+   "driver": "trigger_sources",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/scenarios",
+   "query": [],
+   "reads": [
+    "scenario",
+    "scenario.scenario",
+    "scenario.scenario.project_id",
+    "scenario.scenario.scenario_id",
+    "scenario.trigger",
+    "scenario.trigger.trigger_id"
+   ],
+   "response": "json",
+   "status": 201
+  },
+  {
+   "body": {
+    "agent": {
+     "agent_id": "string",
+     "version": "integer"
+    },
+    "name": "string",
+    "output_binding": {
+     "kind": "string"
+    },
+    "scenario_id": "string",
+    "trigger_binding": {
+     "kind": "string",
+     "messages": [
+      "string"
+     ]
+    },
+    "trigger_filter": "null",
+    "trigger_id": "string",
+    "trigger_options": "null",
+    "trigger_source": {
+     "connection_id": "string",
      "kind": "string",
      "phase": "string",
      "sender_allowlist": [
@@ -3614,6 +4052,49 @@
      "cron": "string",
      "jitter_seconds": "integer",
      "kind": "string",
+     "phase": "string"
+    }
+   },
+   "driver": "trigger_sources",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/scenarios",
+   "query": [],
+   "reads": [
+    "scenario",
+    "scenario.scenario",
+    "scenario.scenario.project_id",
+    "scenario.scenario.scenario_id",
+    "scenario.trigger",
+    "scenario.trigger.trigger_id"
+   ],
+   "response": "json",
+   "status": 201
+  },
+  {
+   "body": {
+    "agent": {
+     "agent_id": "string",
+     "version": "integer"
+    },
+    "name": "string",
+    "output_binding": {
+     "kind": "string"
+    },
+    "scenario_id": "string",
+    "trigger_binding": {
+     "kind": "string",
+     "messages": [
+      "string"
+     ]
+    },
+    "trigger_filter": "null",
+    "trigger_id": "string",
+    "trigger_options": "null",
+    "trigger_source": {
+     "event_type": "string",
+     "kind": "string",
+     "origin_trigger_id": "string",
      "phase": "string"
     }
    },
@@ -12714,7 +13195,10 @@
    "body": {
     "display_name": "string",
     "setup_kind": "string",
-    "signing_secret": "string"
+    "signing_secret": "string",
+    "slack_app_id": "string",
+    "slack_channel_id": "string",
+    "slack_team_id": "string"
    },
    "driver": "connection_setup_cli",
    "enumerated": [],

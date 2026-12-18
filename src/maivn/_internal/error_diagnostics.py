@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from contextlib import suppress
+from decimal import Decimal
 from typing import cast
 
 from maivn._internal.sanitize import sanitize_user_facing_error_message
@@ -65,6 +66,87 @@ def attach_error_diagnostics(error: BaseException, *sources: Mapping[str, object
             setattr(error, 'correlation', correlation)  # noqa: B010 - additive third-party exception metadata.
 
 
+_SAFETY_GUIDANCE = {
+    'provider_safety_warn': (
+        'A safety check stopped this request. Review the acceptable use policy before trying again.'
+    ),
+    'provider_safety_pause': (
+        'AI access is temporarily paused. Stop automatic retries and contact your project admin.'
+    ),
+    'provider_safety_hold': (
+        'AI access is on hold for review. Contact support if you believe this is a mistake.'
+    ),
+    'provider_safety_refusal': (
+        'A safety check stopped this response. Review the request before trying again.'
+    ),
+    'provider_safety_unavailable': 'We could not check AI access. Please try again later.',
+}
+_SUPPORT_REFERENCE = re.compile(
+    r'\bSupport reference ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})\.\Z'
+)
+
+
+def provider_safety_message(code: str | None, detail: str | None = None) -> str | None:
+    """Never copy free-form upstream words into a user-facing safety decision."""
+    message = _SAFETY_GUIDANCE.get(code or '')
+    if (
+        message
+        and detail
+        and code in {'provider_safety_warn', 'provider_safety_pause', 'provider_safety_hold'}
+    ):
+        match = _SUPPORT_REFERENCE.search(detail[-_MAX_MESSAGE_CHARS:])
+        if match:
+            return f'{message} Support reference {match.group(1)}.'
+    return message
+
+
+_USD = re.compile(r'(?:0|[1-9][0-9]{0,17})(?:\.[0-9]{1,12})?')
+_MAX_PENDING = 1_000_000
+_NO_QUOTE = (
+    'The next step could not fit within the spending limit. '
+    'Try a smaller task or a less expensive model.'
+)
+
+
+def _usd(value: object) -> str | None:
+    return value if isinstance(value, str) and _USD.fullmatch(value) else None
+
+
+def budget_message(code: str | None, source: object = None) -> str | None:
+    """Explain an observed reservation without trusting free text on the wire."""
+    if code != 'request_budget_exhausted':
+        return None
+    if not isinstance(source, Mapping):
+        return _NO_QUOTE
+    facts = cast('Mapping[str, object]', source)
+    limit = _usd(facts.get('max_expense_usd'))
+    needed = _usd(facts.get('reservation_usd'))
+    if not limit or not needed or Decimal(limit) <= 0 or Decimal(needed) <= 0:
+        return _NO_QUOTE
+    message = (
+        f'This run has a ${limit} limit. The next step needed a ${needed} reservation. '
+        'That step was not charged.'
+    )
+    available = _usd(facts.get('available_usd'))
+    if available and Decimal(available) <= Decimal(limit):
+        message += f' The next balance check showed ${available} available.'
+    pending = _usd(facts.get('pending_usd'))
+    count = facts.get('pending_calls')
+    held = False
+    if pending and Decimal(pending) > 0 and type(count) is int and 0 < count <= _MAX_PENDING:
+        noun = 'call' if count == 1 else 'calls'
+        message += f' ${pending} was held for {count} other {noun}.'
+        held = bool(
+            available
+            and Decimal(available) < Decimal(needed) <= Decimal(available) + Decimal(pending)
+        )
+    if Decimal(needed) > Decimal(limit):
+        return message + ' Choose a less expensive model or reduce the output limit.'
+    if held:
+        return message + ' Try fewer parallel calls or a smaller task.'
+    return message + ' Try a smaller task or a less expensive model.'
+
+
 _ACTION_HINTS: tuple[tuple[frozenset[str], str], ...] = (
     (
         frozenset({'durable_event_refused', 'private_placeholder_unresolvable'}),
@@ -102,6 +184,8 @@ _ACTION_HINTS: tuple[tuple[frozenset[str], str], ...] = (
 
 def error_action_hint(code: str | None) -> str:
     """Suggest inspection or correction without authorizing replay of executed work."""
+    if guidance := provider_safety_message(code) or budget_message(code):
+        return guidance
     for codes, hint in _ACTION_HINTS:
         if code in codes:
             return hint
@@ -118,7 +202,9 @@ def safe_error_message(message: str) -> str:
 
 __all__ = [
     'attach_error_diagnostics',
+    'budget_message',
     'diagnostic_facts',
     'error_action_hint',
+    'provider_safety_message',
     'safe_error_message',
 ]

@@ -23,6 +23,7 @@ from maivn._internal.connection_setup_http import (
     safe_origin,
 )
 from maivn._internal.send_test_cli import run_send_test
+from maivn._internal.slack_setup import add_slack_options, slack_fields
 from maivn._internal.webhook_secret_cli import run_webhook_secret
 
 if TYPE_CHECKING:
@@ -105,6 +106,7 @@ def _parser() -> argparse.ArgumentParser:
             '(outgoing webhook). Never put these values in command arguments.'
         ),
     )
+    add_slack_options(parser)
     return parser
 
 
@@ -129,6 +131,7 @@ def _public_body(options: argparse.Namespace) -> dict[str, object]:
         body['stripe_livemode'] = options.stripe_mode == 'live'
     elif options.stripe_mode is not None:
         refuse('stripe_mode_requires_stripe')
+    body.update(slack_fields(options))
     body.update(_discord_fields(options))
     return body
 

@@ -103,6 +103,14 @@ async def trigger_sources(api: FakeApi) -> None:
         lambda: agent.on_storage('artifact', operation='inserted'),
         agent.on_reply,
         agent.on_tool_fire,
+        lambda: agent.on_approval('conn_1'),
+        lambda: agent.on_external_file('conn_1'),
+        lambda: agent.on_calendar_event('conn_1'),
+        lambda: agent.on_feed_change('conn_1'),
+        lambda: agent.on_ticket('conn_1'),
+        lambda: agent.on_queue_message('conn_1'),
+        lambda: agent.on_missing_event('paid', deadline_seconds=300),
+        lambda: agent.on_handoff('trg_0'),
     ]
     for index, make in enumerate(sources):
         builder = make().key(f'source-{index}').asking('Handle {{event.id}}')
@@ -568,7 +576,13 @@ async def connection_setup_cli(api: FakeApi) -> None:
     shapes: list[tuple[str, list[str], dict[str, str], dict[str, Any], bool]] = [
         ('form_webhook', [], {}, {}, True),
         ('email_inbox', [], {}, email_fields, True),
-        ('slack_app', [], {'signing_secret': 'signing-secret-1'}, {}, False),
+        (
+            'slack_app',
+            ['--slack-team-id', 'T123', '--slack-app-id', 'A456', '--slack-channel-id', 'C789'],
+            {'signing_secret': 'signing-secret-1'},
+            {},
+            False,
+        ),
         ('github_app', [], {'webhook_secret': 'webhook-secret-1'}, {}, False),
         (
             'stripe_webhook',

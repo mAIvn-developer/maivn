@@ -16,8 +16,10 @@ from maivn import Agent, Client, ClientConfig, MaivnHTTPError, MaivnSDKError
 from maivn._internal.compat.invocation import response_from_stream_events
 from maivn._internal.error_diagnostics import (
     attach_error_diagnostics,
+    budget_message,
     diagnostic_facts,
     error_action_hint,
+    provider_safety_message,
     safe_error_message,
 )
 from maivn._internal.models import StreamEvent
@@ -267,8 +269,46 @@ def test_only_structural_facts_are_disclosed() -> None:
     }
     long_message = 'x' * 10000
     assert len(safe_error_message(long_message)) < len(long_message)
+    assert safe_error_message('short message') == 'short message'
+    assert diagnostic_facts({'attempt_index': 2}) == {'attempt_index': 2}
     assert 'settlement' in error_action_hint('usage_pending')
     assert 'completed before cancellation' in error_action_hint('cancelled')
+    assert 'Inspect the failed session' in error_action_hint('unknown_error_code')
+    assert 'safety check' in error_action_hint('provider_safety_warn').lower()
+    assert 'spending limit' in error_action_hint('request_budget_exhausted')
+    assert budget_message('other_code', {'max_expense_usd': '1'}) is None
+    assert 'spending limit' in (budget_message('request_budget_exhausted', 'not-a-map') or '')
+    assert 'spending limit' in (
+        budget_message('request_budget_exhausted', {'max_expense_usd': '0', 'reservation_usd': '1'})
+        or ''
+    )
+    assert 'Try a smaller task' in (
+        budget_message(
+            'request_budget_exhausted',
+            {'max_expense_usd': '5.00', 'reservation_usd': '2.00', 'available_usd': '1.00'},
+        )
+        or ''
+    )
+    assert 'fewer parallel calls' in (
+        budget_message(
+            'request_budget_exhausted',
+            {
+                'max_expense_usd': '5.00',
+                'reservation_usd': '2.00',
+                'available_usd': '1.00',
+                'pending_usd': '2.00',
+                'pending_calls': 1,
+            },
+        )
+        or ''
+    )
+    assert 'Support reference 11111111-1111-4111-8111-111111111111.' in (
+        provider_safety_message(
+            'provider_safety_hold',
+            'Held for review. Support reference 11111111-1111-4111-8111-111111111111.',
+        )
+        or ''
+    )
 
 
 def test_sdk_import_needs_no_optional_observability() -> None:

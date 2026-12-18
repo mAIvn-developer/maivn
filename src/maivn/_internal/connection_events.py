@@ -19,9 +19,9 @@ from maivn_contracts.scenarios import FormSubmittedEvent
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-_ATTEMPTS = 3
+SEND_ATTEMPTS = 3
 _ASCII_SPACE = 32
-_RETRYABLE = {408, 429, 500, 502, 503, 504}
+RETRYABLE_STATUSES = {408, 429, 500, 502, 503, 504}
 
 
 @dataclass(frozen=True)
@@ -49,15 +49,8 @@ class FormPublishError(RuntimeError):
         super().__init__(message)
 
 
-class FormPublisher:
-    """Send selected fields from a backend, never from browser signing code.
-
-    ``receiver_url`` is the full saved connection callback URL. HTTPS is required
-    except for literal localhost, 127.0.0.1 or ::1 development receivers. Redirects
-    are never followed. Three attempts reuse the exact body and submission time;
-    only the HMAC signing timestamp is refreshed. Reuse your submission ID after
-    an uncertain response: the receiver keeps the first accepted submission.
-    """
+class SignedSender:
+    """Shared private transport for server-side publishers."""
 
     def __init__(self, *, receiver_url: str, connection_id: str, secret: str) -> None:
         """Configure an explicit receiver and a privately obtained signing secret."""
@@ -66,43 +59,7 @@ class FormPublisher:
         )
         self._secret = _signing_secret(secret)
 
-    def submit(
-        self, form_id: str, submission_id: str, fields: Mapping[str, object]
-    ) -> FormPublishReceipt:
-        """Submit one stable caller identity and return accepted delivery correlation."""
-        event = FormSubmittedEvent.model_validate(
-            {
-                'form_id': form_id,
-                'submission_id': submission_id,
-                'submitted_at': datetime.now(UTC),
-                'fields': fields,
-            }
-        )
-        body = json.dumps(
-            event.model_dump(mode='json'), ensure_ascii=False, sort_keys=True, separators=(',', ':')
-        ).encode('utf-8')
-        delivery_id = hashlib.sha256(f'form\0{form_id}\0{submission_id}'.encode()).hexdigest()
-        status: int | None = None
-        for attempt in range(_ATTEMPTS):
-            try:
-                status = self._send(body)
-            except (OSError, http.client.HTTPException):
-                status = None
-            if status == HTTPStatus.ACCEPTED:
-                return FormPublishReceipt(
-                    accepted=True,
-                    form_id=form_id,
-                    submission_id=submission_id,
-                    delivery_id=delivery_id,
-                    status_code=status,
-                )
-            if status is not None and status not in _RETRYABLE:
-                raise FormPublishError(status)
-            if attempt + 1 < _ATTEMPTS:
-                time.sleep(0.2 * (attempt + 1))
-        raise FormPublishError(status)
-
-    def _send(self, body: bytes) -> int:
+    def _send(self, body: bytes, *, require_dispatch: bool = False) -> int:
         timestamp = str(int(time.time()))
         signed = b'POST.' + self._path.encode() + b'.' + timestamp.encode() + b'.' + body
         digest = hmac.new(self._secret, signed, hashlib.sha256).hexdigest()
@@ -123,9 +80,63 @@ class FormPublisher:
             response = connection.getresponse()
             # Acceptance is the canonical status. Never expose arbitrary provider text,
             # follow Location, or buffer an unbounded response body.
+            if (
+                require_dispatch
+                and response.status == HTTPStatus.ACCEPTED
+                and response.getheader('X-Maivn-Receiver') != 'maivn.trigger.v1'
+            ):
+                message = 'Receiver does not support durable publisher acknowledgements'
+                raise RuntimeError(message)
             return response.status
         finally:
             connection.close()
+
+
+class FormPublisher(SignedSender):
+    """Send selected fields from a backend, never from browser signing code.
+
+    ``receiver_url`` is the full saved connection callback URL. HTTPS is required
+    except for literal localhost, 127.0.0.1 or ::1 development receivers. Redirects
+    are never followed. Three attempts reuse the exact body and submission time;
+    only the HMAC signing timestamp is refreshed. Reuse your submission ID after
+    an uncertain response: the receiver keeps the first accepted submission.
+    """
+
+    def submit(
+        self, form_id: str, submission_id: str, fields: Mapping[str, object]
+    ) -> FormPublishReceipt:
+        """Submit one stable caller identity and return accepted delivery correlation."""
+        event = FormSubmittedEvent.model_validate(
+            {
+                'form_id': form_id,
+                'submission_id': submission_id,
+                'submitted_at': datetime.now(UTC),
+                'fields': fields,
+            }
+        )
+        body = json.dumps(
+            event.model_dump(mode='json'), ensure_ascii=False, sort_keys=True, separators=(',', ':')
+        ).encode('utf-8')
+        delivery_id = hashlib.sha256(f'form\0{form_id}\0{submission_id}'.encode()).hexdigest()
+        status: int | None = None
+        for attempt in range(SEND_ATTEMPTS):
+            try:
+                status = self._send(body)
+            except (OSError, http.client.HTTPException):
+                status = None
+            if status == HTTPStatus.ACCEPTED:
+                return FormPublishReceipt(
+                    accepted=True,
+                    form_id=form_id,
+                    submission_id=submission_id,
+                    delivery_id=delivery_id,
+                    status_code=status,
+                )
+            if status is not None and status not in RETRYABLE_STATUSES:
+                raise FormPublishError(status)
+            if attempt + 1 < SEND_ATTEMPTS:
+                time.sleep(0.2 * (attempt + 1))
+        raise FormPublishError(status)
 
 
 def _signing_secret(secret: object) -> bytes:

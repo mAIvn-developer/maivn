@@ -25,6 +25,7 @@ from maivn._internal.concurrent_jobs import (
     ConcurrentJobsLimitError,
     concurrent_jobs_wait,
 )
+from maivn._internal.error_diagnostics import budget_message, provider_safety_message
 from maivn._internal.errors import (
     HOSTED_JOB_LOCAL_TOOLS_ERROR_CODE,
     HostedJobLocalToolsError,
@@ -376,7 +377,18 @@ def _raise_for_status(response: httpx.Response) -> None:
     body = _error_body(response)
     reason = _string_field(body, 'detail') or response.reason_phrase
     code = _string_field(body, 'code')
+    if safety := provider_safety_message(code, reason):
+        raise MaivnHTTPError(status_code=response.status_code, reason=safety, code=code)
     context = body.get('context') if body is not None else None
+    if guidance := budget_message(
+        code, cast('JsonObject', context).get('budget') if isinstance(context, dict) else None
+    ):
+        raise MaivnHTTPError(
+            status_code=response.status_code,
+            reason=guidance,
+            code=code,
+            detail=cast('JsonObject', context) if isinstance(context, dict) else None,
+        )
     fields = _fields(body)
     if response.status_code == HTTPStatus.UNPROCESSABLE_ENTITY and _rejects_await_for(fields):
         reason = _AWAIT_FOR_UNSUPPORTED

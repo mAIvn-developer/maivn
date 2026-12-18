@@ -3,12 +3,37 @@
 import asyncio
 
 import httpx
+import pytest
 
 from maivn import MaivnHTTPError
 from maivn._internal.transport.http import HttpJsonClient
 
 _UNPROCESSABLE = 422
 _RETRY_AFTER_SECONDS = 3
+
+
+def test_safety_error_does_not_repeat_free_text_from_the_wire() -> None:
+    """Keep the machine code and give a safe next step on direct HTTP refusals."""
+    body = {
+        'code': 'provider_safety_hold',
+        'detail': 'sensitive content. Support reference not-a-valid-reference.',
+        'fields': [{'field': 'input', 'message': 'sensitive value'}],
+        'context': {'text': 'sensitive'},
+    }
+    client = HttpJsonClient(
+        base_url='https://example.invalid',
+        api_key='test',
+        timeout_seconds=1,
+        transport=httpx.MockTransport(lambda _: httpx.Response(403, json=body)),
+    )
+    with pytest.raises(MaivnHTTPError) as raised:
+        asyncio.run(client.post('/v1/invoke', {}))
+    assert raised.value.code == 'provider_safety_hold'
+    assert 'on hold' in raised.value.reason
+    assert 'sensitive' not in str(raised.value)
+    assert 'not-a-valid-reference' not in str(raised.value)
+    assert raised.value.fields == []
+    assert raised.value.detail is None
 
 
 def test_validation_error_displays_field_and_reason_without_raw_input() -> None:
@@ -121,3 +146,29 @@ def test_a_server_too_old_for_await_for_says_so() -> None:
     assert error.code == 'validation_failed'
     assert 'too old for depends_on_await_for' in error.reason
     assert error.fields == body['fields']
+
+
+def test_http_budget_error_distinguishes_quote_from_bill() -> None:
+    """Keep the same safe advice when a forced model exceeds the entire cap."""
+    context = {
+        'session_id': 'session-123',
+        'budget': {'max_expense_usd': '2', 'reservation_usd': '21.0204'},
+    }
+    body = {
+        'code': 'request_budget_exhausted',
+        'detail': 'private provider text',
+        'context': context,
+    }
+    client = HttpJsonClient(
+        base_url='https://example.invalid',
+        api_key='test',
+        timeout_seconds=1,
+        transport=httpx.MockTransport(lambda _: httpx.Response(409, json=body)),
+    )
+    with pytest.raises(MaivnHTTPError) as raised:
+        asyncio.run(client.post('/v1/invoke', {}))
+    assert raised.value.detail == context
+    assert '$21.0204 reservation' in raised.value.reason
+    assert 'less expensive model' in raised.value.reason
+    assert 'private' not in str(raised.value)
+    assert 'available' not in raised.value.reason

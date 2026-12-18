@@ -36,11 +36,12 @@ from uuid import uuid4
 
 from maivn._internal.config import LOCAL_BASE_URL, local_tool_base_url
 from maivn._internal.connection_setup_http import SetupRefusalError, refuse, safe_origin
+from maivn._internal.slack_setup import add_slack_options, slack_fields
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
-KINDS = ('incoming_webhook', 'stripe_webhook', 'github_app', 'email_inbox')
+KINDS = ('incoming_webhook', 'stripe_webhook', 'github_app', 'slack_app', 'email_inbox')
 STRIPE_EVENTS = {
     'payment_intent.succeeded': ('payment_intent', 'succeeded'),
     'payment_intent.payment_failed': ('payment_intent', 'requires_payment_method'),
@@ -60,6 +61,7 @@ DEFAULT_EVENTS = {
     'incoming_webhook': 'maivn.test',
     'stripe_webhook': 'payment_intent.succeeded',
     'github_app': 'pull_request.opened',
+    'slack_app': 'app_mention',
     'email_inbox': 'email.received',
 }
 IDENTIFIER = re.compile(r'[A-Za-z0-9][A-Za-z0-9._:-]{0,199}')
@@ -112,7 +114,8 @@ def _parser() -> argparse.ArgumentParser:
             'Event type. incoming_webhook and triggers: any lowercase type (default '
             'maivn.test). stripe_webhook: a supported Stripe type (default '
             'payment_intent.succeeded). github_app: pull_request.<action>, '
-            'issues.<action> or push (default pull_request.opened).'
+            'issues.<action> or push (default pull_request.opened). '
+            'slack_app: app_mention (default) or message.'
         ),
     )
     _ = parser.add_argument(
@@ -133,6 +136,11 @@ def _parser() -> argparse.ArgumentParser:
         default='alerts@example.com',
         help='email_inbox: the From mailbox; use one your trigger allows.',
     )
+    _ = parser.add_argument(
+        '--inbox-domain',
+        default=None,
+        help='For signed email samples, use the inbox domain in your setup receipt.',
+    )
     _ = parser.add_argument('--subject', default='Sample message from maivn connections send-test')
     _ = parser.add_argument(
         '--body-file',
@@ -148,6 +156,7 @@ def _parser() -> argparse.ArgumentParser:
     _ = secret.add_argument(
         '--secret-env', default=None, help='Name of an environment variable holding the secret.'
     )
+    add_slack_options(parser)
     return parser
 
 
@@ -186,6 +195,8 @@ def _event_type(options: argparse.Namespace, route: str) -> str:
         name, _, action = event.partition('.')
         if not (event == 'push' or action in GITHUB_ACTIONS.get(name, ())):
             refuse('unsupported_github_event')
+    elif route == 'slack_app' and event not in {'app_mention', 'message'}:
+        refuse('unsupported_slack_event')
     elif route != 'email_inbox' and EVENT_TYPE.fullmatch(event) is None:
         refuse('invalid_event_type')
     return event
@@ -294,7 +305,13 @@ def _email_sample(options: argparse.Namespace) -> bytes:
     mime = EmailMessage(policy=policy.SMTP)
     mime['Message-ID'] = message_id
     mime['From'] = options.sender
-    mime['To'] = f'{dropzone}@send-test.invalid'
+    domain = cast('str | None', options.inbox_domain) or ''
+    if not domain:
+        refuse('inbox_domain_required')
+    recipient = f'{dropzone}@{domain}'
+    if MAILBOX.fullmatch(recipient) is None or '..' in domain:
+        refuse('invalid_inbox_domain')
+    mime['To'] = recipient
     mime['Subject'] = options.subject
     mime.set_content('Sample message from maivn connections send-test. No mail was sent.\n')
     return _json(
@@ -351,6 +368,13 @@ def _signer(
             'X-GitHub-Delivery': str(uuid4()),
         }
 
+    def slack(secret: bytes, body: bytes) -> dict[str, str]:
+        signed = b'v0:' + stamp.encode() + b':' + body
+        return {
+            'X-Slack-Request-Timestamp': stamp,
+            'X-Slack-Signature': 'v0=' + _hmac_hex(secret, signed),
+        }
+
     def mail(secret: bytes, body: bytes) -> dict[str, str]:
         try:
             envelope: object = json.loads(body)
@@ -374,6 +398,7 @@ def _signer(
         'incoming_webhook': maivn,
         'stripe_webhook': stripe,
         'github_app': github,
+        'slack_app': slack,
     }
     return signers[route]
 
@@ -395,6 +420,24 @@ def _body(options: argparse.Namespace, route: str, event: str, now: int) -> byte
         if REPOSITORY.fullmatch(options.repository) is None:
             refuse('invalid_repository')
         return _github_sample(event, repository=options.repository, branch=options.branch)
+    if route == 'slack_app':
+        fields = slack_fields(options)
+        return _json(
+            {
+                'type': 'event_callback',
+                'event_id': 'Ev' + uuid4().hex,
+                'event_time': now,
+                'team_id': fields['slack_team_id'],
+                'api_app_id': fields['slack_app_id'],
+                'event': {
+                    'type': event,
+                    'channel': fields['slack_channel_id'],
+                    'user': 'UEXAMPLE',
+                    'text': 'Sample for review',
+                    'ts': f'{now}.000001',
+                },
+            }
+        )
     return _trigger_sample(event)
 
 

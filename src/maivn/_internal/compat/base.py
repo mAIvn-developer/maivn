@@ -248,6 +248,45 @@ class BaseScope:
             )
         )
 
+    def on_approval(self, connection_id: str) -> TriggerInvocationBuilder:
+        """Listen for signed approval.decided notifications from one project connection."""
+        return self.on_connection(connection_id, event_type='approval.decided')
+
+    def on_external_file(self, connection_id: str) -> TriggerInvocationBuilder:
+        """Listen for signed storage.changed notifications from one project connection."""
+        return self.on_connection(connection_id, event_type='storage.changed')
+
+    def on_calendar_event(self, connection_id: str) -> TriggerInvocationBuilder:
+        """Listen for signed calendar.changed notifications from one project connection."""
+        return self.on_connection(connection_id, event_type='calendar.changed')
+
+    def on_feed_change(self, connection_id: str) -> TriggerInvocationBuilder:
+        """Listen for signed feed.changed notifications from one project connection."""
+        return self.on_connection(connection_id, event_type='feed.changed')
+
+    def on_ticket(self, connection_id: str) -> TriggerInvocationBuilder:
+        """Listen for signed ticket.changed notifications from one project connection."""
+        return self.on_connection(connection_id, event_type='ticket.changed')
+
+    def on_queue_message(self, connection_id: str) -> TriggerInvocationBuilder:
+        """Listen for signed queue.message notifications from one project connection."""
+        return self.on_connection(connection_id, event_type='queue.message')
+
+    def on_missing_event(
+        self, condition: str, *, deadline_seconds: int
+    ) -> TriggerInvocationBuilder:
+        """Fire if the named condition is still missing at the server deadline."""
+        return self.on_sla(
+            condition, fire_when='condition_missing', deadline_seconds=deadline_seconds
+        )
+
+    def on_handoff(self, origin_trigger_id: str) -> TriggerInvocationBuilder:
+        """Continue a specific same-project trigger's completed session."""
+        if not origin_trigger_id or not origin_trigger_id.strip():
+            message = 'handoff requires an origin trigger id'
+            raise ValueError(message)
+        return self.on_event('session.completed', origin_trigger_id=origin_trigger_id)
+
     def on_payment(
         self, connection_id: str, *, status: Literal['succeeded', 'failed'] = 'succeeded'
     ) -> TriggerInvocationBuilder:

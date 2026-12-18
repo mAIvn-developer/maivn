@@ -17,7 +17,7 @@ from pydantic import ValidationError
 
 from maivn import Agent
 from maivn._internal import connection_events as sender
-from maivn.connection_events import FormPublisher, FormPublishError
+from maivn.connection_events import FormPublisher, FormPublishError, TriggerPublisher
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -29,7 +29,9 @@ MAX_ATTEMPTS = 3
 
 
 @contextmanager
-def receiver(statuses: list[int]) -> Generator[tuple[str, list[tuple[bytes, str]]]]:
+def receiver(
+    statuses: list[int], *, durable: bool = False
+) -> Generator[tuple[str, list[tuple[bytes, str]]]]:
     """Capture actual HTTP bytes without contacting a provider."""
     captured: list[tuple[bytes, str]] = []
 
@@ -39,6 +41,8 @@ def receiver(statuses: list[int]) -> Generator[tuple[str, list[tuple[bytes, str]
             captured.append((body, self.headers['X-Maivn-Signature']))
             assert self.path == PATH
             self.send_response(statuses[min(len(captured) - 1, len(statuses) - 1)])
+            if durable:
+                self.send_header('X-Maivn-Receiver', 'maivn.trigger.v1')
             self.end_headers()
             self.wfile.write(b'{"accepted":true}')
 
@@ -54,6 +58,21 @@ def receiver(statuses: list[int]) -> Generator[tuple[str, list[tuple[bytes, str]
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+def test_queue_release_requires_durable_receiver() -> None:
+    """The old 202 response cannot release work. Replaying on an updated receiver can."""
+    releases: list[bool] = []
+    with receiver([202]) as (url, old):
+        publisher = TriggerPublisher(receiver_url=url, connection_id='conn_forms', secret=SECRET)
+        with pytest.raises(RuntimeError, match='durable'):
+            publisher.queue_message('q', 'id', {}, acknowledge=lambda: releases.append(True))
+    assert not releases
+    with receiver([202], durable=True) as (url, current):
+        publisher = TriggerPublisher(receiver_url=url, connection_id='conn_forms', secret=SECRET)
+        publisher.queue_message('q', 'id', {}, acknowledge=lambda: releases.append(True))
+    assert releases == [True]
+    assert current[0][0] == old[0][0]
 
 
 def test_form_selector_survives_where() -> None:

@@ -5,10 +5,12 @@ to your backend, which calls ``FormPublisher.submit`` with a stable submission I
 """
 
 from maivn._internal.connection_events import FormPublisher, FormPublishError, FormPublishReceipt
+from maivn._internal.event_publisher import ChangeCursor, TriggerPublisher
 from maivn._internal.local_file_scan import FileScanLimitError
 from maivn._internal.local_file_watch import FileDeliveryResult, FileScanResult, LocalFileWatcher
 
 __all__ = [
+    'ChangeCursor',
     'FileDeliveryResult',
     'FileScanLimitError',
     'FileScanResult',
@@ -16,4 +18,5 @@ __all__ = [
     'FormPublishReceipt',
     'FormPublisher',
     'LocalFileWatcher',
+    'TriggerPublisher',
 ]

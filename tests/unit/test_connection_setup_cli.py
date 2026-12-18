@@ -238,6 +238,11 @@ def test_each_existing_setup_kind_uses_only_its_owner_fields(
         expected: dict[str, object] = {'setup_kind': kind, 'display_name': 'Terminal forms'}
         if field:
             expected[field] = private[field]
+        if kind == 'slack_app':
+            expected.update(slack_team_id='T123', slack_app_id='A456', slack_channel_id='C789')
+            args.extend(
+                ['--slack-team-id', 'T123', '--slack-app-id', 'A456', '--slack-channel-id', 'C789']
+            )
         if kind == 'stripe_webhook':
             args.extend(['--stripe-mode', 'test'])
             expected['stripe_livemode'] = False

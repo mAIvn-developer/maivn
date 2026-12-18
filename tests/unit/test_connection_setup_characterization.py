@@ -57,6 +57,10 @@ def _args(origin: str = HTTPS_ORIGIN, **overrides: str | None) -> list[str]:
         '--kind': 'slack_app',
     }
     options.update({f'--{key.replace("_", "-")}': value for key, value in overrides.items()})
+    if options.get('--kind') == 'slack_app':
+        options.update(
+            {'--slack-team-id': 'T123', '--slack-app-id': 'A456', '--slack-channel-id': 'C789'}
+        )
     argv = ['create']
     for name, value in options.items():
         if value is not None:

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.4.0] - 2026-12-16
+
+### Added
+
+- Publish signed trigger events for a specific connection and sign in to the
+  selected connection during setup.
+- See why an AI request was paused or a spending limit stopped a step,
+  including when a response is streamed.
+
 ## [3.3.0] - 2026-12-13
 
 ### Fixed

@@ -8,7 +8,11 @@ from typing import TYPE_CHECKING, cast
 from maivn_contracts.messages import Message
 
 from maivn._internal.api.async_stream import close_async_iterator
-from maivn._internal.error_diagnostics import attach_error_diagnostics
+from maivn._internal.error_diagnostics import (
+    attach_error_diagnostics,
+    budget_message,
+    provider_safety_message,
+)
 from maivn._internal.errors import DurableBoundaryRefusedError, MaivnSDKError
 from maivn._internal.event_message import message_from_event
 from maivn._internal.models import InvokeResponse, JsonObject, StreamEvent
@@ -145,6 +149,13 @@ def raise_for_terminal_error(
         return
     error_type = _first_string(payload.get('error_type'), data.get('error_type'))
     error_code = _first_string(payload.get('error_code'), data.get('error_code'))
+    guidance = provider_safety_message(
+        error_code, _first_string(payload.get('detail'), data.get('detail'))
+    ) or budget_message(error_code, payload.get('budget', data.get('budget')))
+    if guidance is not None:
+        error = MaivnSDKError(guidance)
+        attach_error_diagnostics(error, payload, data)
+        raise error
     refusal_reason = tool_failure if error_code == 'tool_repeated_failure' else None
     if error_code == 'redacted_message_attachment_unshieldable':
         refusal_reason = (

@@ -159,6 +159,60 @@ def test_incoming_webhook_uses_the_platform_hmac_over_method_path_timestamp_body
     assert _receipt(capsys)['accepted'] is True
 
 
+def test_slack_sample_requires_the_connection_route(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Do not report a successful sample for a made-up team, app and channel."""
+    with receiver() as (origin, requests), pytest.raises(SystemExit):
+        _run(
+            monkeypatch,
+            '--base-url',
+            origin,
+            '--connection-id',
+            CONNECTION,
+            '--kind',
+            'slack_app',
+            stdin=SECRET + '\n',
+        )
+    assert requests == []
+    assert _refusal(capsys) == 'slack_team_app_and_channel_ids_required'
+
+
+def test_slack_delivery_signs_the_actual_event_callback(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The same bytes verified by the receiver identify a distinct test delivery."""
+    with receiver() as (origin, requests):
+        _run(
+            monkeypatch,
+            '--base-url',
+            origin,
+            '--connection-id',
+            CONNECTION,
+            '--kind',
+            'slack_app',
+            '--slack-team-id',
+            'T123',
+            '--slack-app-id',
+            'A456',
+            '--slack-channel-id',
+            'C789',
+            stdin=SECRET + '\n',
+        )
+    (request,) = requests
+    headers = request['headers']
+    stamp = headers['x-slack-request-timestamp'].encode()
+    assert headers['x-slack-signature'] == 'v0=' + _hex(b'v0:' + stamp + b':' + request['body'])
+    payload = json.loads(request['body'])
+    assert payload['type'] == 'event_callback'
+    assert payload['team_id'] == 'T123'
+    assert payload['api_app_id'] == 'A456'
+    assert payload['event']['channel'] == 'C789'
+    assert payload['event']['type'] == 'app_mention'
+    assert payload['event_id'].startswith('Ev')
+    assert _receipt(capsys)['accepted'] is True
+
+
 @pytest.mark.parametrize(('mode', 'livemode'), [('test', False), ('live', True)])
 def test_stripe_delivery_is_a_signed_event_in_the_connection_mode(
     monkeypatch: pytest.MonkeyPatch,
@@ -336,6 +390,8 @@ def test_email_delivery_is_a_signed_gateway_envelope_for_the_inbox(
             'email_inbox',
             '--dropzone',
             dropzone,
+            '--inbox-domain',
+            'inbound.example.org',
             '--sender',
             'alerts@example.com',
             '--subject',
@@ -352,7 +408,7 @@ def test_email_delivery_is_a_signed_gateway_envelope_for_the_inbox(
     assert envelope['authentication']['dmarc'] == 'pass'
     message = email.message_from_bytes(base64.b64decode(envelope['raw_message']))
     assert message['From'] == 'alerts@example.com'
-    assert message['To'].startswith(dropzone + '@')
+    assert message['To'] == dropzone + '@inbound.example.org'
     assert message['Subject'] == 'Disk almost full'
     assert message['Message-ID'] == envelope['message_id']
     assert _receipt(capsys)['accepted'] is True
@@ -403,6 +459,8 @@ EMAIL_INBOX = ('--connection-id', CONNECTION, '--kind', 'email_inbox', '--dropzo
             ('--connection-id', CONNECTION, '--kind', 'github_app', '--repository', 'no-slash'),
             'invalid_repository',
         ),
+        (EMAIL_INBOX, 'inbox_domain_required'),
+        ((*EMAIL_INBOX, '--inbox-domain', 'a..invalid'), 'invalid_inbox_domain'),
         ((*EMAIL_INBOX, '--sender', 'a..b@example.com'), 'invalid_sender'),
         ((*EMAIL_INBOX, '--subject', 'line one\nline two'), 'invalid_subject'),
     ],

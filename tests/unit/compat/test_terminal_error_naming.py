@@ -24,6 +24,39 @@ def _error_event(payload: dict[str, object]) -> StreamEvent:
     return StreamEvent(position=0, event_type='error', data=dict(payload))
 
 
+@pytest.mark.parametrize(
+    ('decision', 'guidance'),
+    [
+        ('warn', 'acceptable use'),
+        ('pause', 'temporarily paused'),
+        ('hold', 'on hold'),
+        ('refusal', 'Review the request'),
+        ('unavailable', 'try again later'),
+    ],
+)
+def test_safety_errors_offer_local_guidance_without_echoing_provider_content(
+    decision: str, guidance: str
+) -> None:
+    """The diagnostic is safe even if a stream includes unrelated provider details."""
+    ref = '12345678-1234-1234-1234-1234567890ab'
+    code = f'provider_safety_{decision}'
+    payload: dict[str, object] = {
+        'error_code': code,
+        'error_type': 'private-type',
+        'message': 'private-message',
+        'detail': f'private-content. Support reference {ref}.',
+        'refused_path': 'private-path',
+        'session_id': 'session-123',
+    }
+    with pytest.raises(MaivnSDKError) as raised:
+        _raise_for_terminal_error(_error_event(payload), payload, payload)
+    assert raised.value.error_code == code
+    assert raised.value.session_id == 'session-123'
+    assert guidance in str(raised.value)
+    assert 'private-' not in str(raised.value)
+    assert (ref in str(raised.value)) == (decision in ('warn', 'pause', 'hold'))
+
+
 def test_recording_refusal_explains_private_transcript_alternative() -> None:
     """A value-free durable code still produces actionable user guidance."""
     payload: dict[str, object] = {'error_code': 'redacted_message_attachment_unshieldable'}
@@ -156,3 +189,36 @@ def test_failed_invoke_retains_session_identity_for_usage_reconciliation(code: s
     assert caught.value.session_id == 'ses-failed'
     assert caught.value.root_event_id == 'evt-root-failed'
     assert str(caught.value) == code
+
+
+@pytest.mark.parametrize('unsafe', [False, True])
+def test_budget_error_explains_the_reservation_without_echoing_free_text(*, unsafe: bool) -> None:
+    """Only bounded prices and a count can reach the customer."""
+    payload: dict[str, object] = {
+        'error_code': 'request_budget_exhausted',
+        'message': 'private upstream text',
+        'refused_path': 'private path',
+        'session_id': 'session-123',
+        'budget': {
+            'max_expense_usd': '2',
+            'reservation_usd': 'private quote' if unsafe else '1.20',
+            'available_usd': '0.35',
+            'pending_usd': '1.25',
+            'pending_calls': 3,
+        },
+    }
+    with pytest.raises(MaivnSDKError) as raised:
+        _raise_for_terminal_error(_error_event(payload), payload, payload)
+    message = str(raised.value)
+    assert raised.value.error_code == 'request_budget_exhausted'
+    assert raised.value.session_id == 'session-123'
+    assert 'private' not in message
+    if unsafe:
+        assert 'spending limit' in message
+        assert '$' not in message
+    else:
+        assert '$1.20 reservation' in message
+        assert '$0.35 available' in message
+        assert '$1.25 was held for 3 other calls' in message
+        assert 'not charged' in message
+        assert 'fewer parallel calls' in message
