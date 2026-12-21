@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import sys
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -123,3 +125,41 @@ class _Cp1252Console:
     """Stand-in for the reporter module's sys handle on a cp1252 console."""
 
     stdout = _Cp1252Stdout()
+
+
+class _PipedStdout(io.StringIO):
+    """A piped stdout: its reader has only what was written by the last flush."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.received = ''
+
+    def flush(self) -> None:
+        super().flush()
+        self.received = self.getvalue()
+
+
+def test_an_event_line_reaches_a_piped_reader_when_it_is_printed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Progress lines do not wait in a buffer for the first streamed text."""
+    piped = _PipedStdout()
+    monkeypatch.setattr(sys, 'stdout', piped)
+    reporter = SimpleReporter(enabled=True)
+
+    reporter.print_event('running', 'fetch_data')
+
+    assert piped.received.endswith('Running fetch_data\n')
+
+
+def test_a_final_response_reaches_a_piped_reader_when_it_is_printed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A long-lived caller's reader gets the answer without waiting for the next write."""
+    piped = _PipedStdout()
+    monkeypatch.setattr(sys, 'stdout', piped)
+    reporter = SimpleReporter(enabled=True)
+
+    reporter.print_final_response('All done.')
+
+    assert 'All done.' in piped.received

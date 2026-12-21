@@ -36,6 +36,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
     from datetime import datetime, timezone
 
+    from maivn_contracts.scenarios import EmailAttachmentFilter
     from maivn_contracts.scenarios.model import (
         ChainedEventType,
         DataPlaneEventOperation,
@@ -471,19 +472,44 @@ class BaseScope:
             )
         )
 
-    def on_email(
+    def on_email(  # noqa: PLR0913
         self,
         connection_id: str,
+        sender_allowlist: Sequence[str] = (),
         *,
-        sender_allowlist: tuple[str, ...],
+        any_authenticated_sender: bool = False,
+        recipients: Sequence[str] = (),
+        subject_contains: Sequence[str] = (),
+        body_contains: Sequence[str] = (),
+        attachments: EmailAttachmentFilter | Mapping[str, object] | None = None,
+        folder: str | None = None,
+        match: Literal['all', 'any'] = 'all',
     ) -> TriggerInvocationBuilder:
-        """Build a verified project drop-zone email trigger."""
+        """Build an email trigger for a project email connection.
+
+        Name the senders allowed to fire it in ``sender_allowlist``, or pass
+        ``any_authenticated_sender=True`` to accept any sender whose mail passes DMARC;
+        exactly one of the two is required. The other arguments narrow which emails
+        match: ``recipients``, ``subject_contains``, ``body_contains`` and ``attachments``
+        are the condition groups (any entry inside a group is enough) and ``match`` says
+        whether every group that is set (``'all'``) or just one (``'any'``) must match.
+        ``folder`` limits a connected mailbox to one provider folder or label id.
+        """
         return self.on(
-            EmailToInvokeSource(
-                kind='email_to_invoke',
-                phase='phase_2',
-                connection_id=connection_id,
-                sender_allowlist=sender_allowlist,
+            EmailToInvokeSource.model_validate(
+                {
+                    'kind': 'email_to_invoke',
+                    'phase': 'phase_2',
+                    'connection_id': connection_id,
+                    'sender_allowlist': tuple(sender_allowlist),
+                    'any_authenticated_sender': any_authenticated_sender,
+                    'recipients': tuple(recipients),
+                    'subject_contains': tuple(subject_contains),
+                    'body_contains': tuple(body_contains),
+                    'attachments': attachments,
+                    'folder': folder,
+                    'match': match,
+                }
             )
         )
 

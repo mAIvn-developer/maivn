@@ -30,7 +30,12 @@ from http import HTTPStatus
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias, cast
 
 import httpx
-from maivn_contracts.scenarios.templates import render_event_template
+from maivn_contracts.scenarios.templates import (
+    email_event_text,
+    is_email_event,
+    render_email_event_template,
+    render_event_template,
+)
 
 from maivn._internal.compat.logging import get_logger
 from maivn._internal.errors import MaivnHTTPError, MaivnSDKError
@@ -92,12 +97,15 @@ class ClaimedWork:
         """
         binding: JsonObject = self.binding or {}
         raw = binding.get('messages') if binding.get('kind') == 'template' else None
-        if not isinstance(raw, list):
-            return [json.dumps(self.payload, sort_keys=True, default=str)]
-        templates = cast('list[object]', raw)
-        if not templates:
-            return [json.dumps(self.payload, sort_keys=True, default=str)]
-        return [render_event_template(str(template), self.payload) for template in templates]
+        is_email = is_email_event(self.payload)
+        if not isinstance(raw, list) or not raw:
+            return [email_event_text(self.payload) if is_email else self._event_text()]
+        render = render_email_event_template if is_email else render_event_template
+        return [render(str(template), self.payload) for template in cast('list[object]', raw)]
+
+    def _event_text(self) -> str:
+        """Hand over the event itself when the binding gives no usable instruction."""
+        return json.dumps(self.payload, sort_keys=True, default=str)
 
 
 @dataclass(frozen=True, slots=True)

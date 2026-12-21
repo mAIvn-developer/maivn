@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.5.0] - 2026-12-21
+
+### Added
+
+- Email connection management commands in the CLI (`connect`, `status`, `deliveries`, `folders`, `pause`, `resume`, `disconnect`) with diagnostics and setup-message privacy defaults.
+- Optional email filter arguments on `on_email` and shared external-sender text marking for claimed email fires.
+
+### Fixed
+
+- Redaction previews show local originals for request-level attachments alongside a system prompt.
+- Terminal reporter flushes each output line as it is written.
+
+### Changed
+
+- Requires `maivn-contracts>=0.1.11,<0.2`.
+
 ## [3.4.0] - 2026-12-16
 
 ### Added

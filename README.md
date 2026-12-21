@@ -695,3 +695,54 @@ Each grouped span or region carries its `input_index`; `member_keys` identifies 
 original groups for merge undo. `local_values()` reads only caller-owned text and is
 never sent back by the service. Drafts stay in encrypted client-held capsules; only
 explicit approvals or reads with their IDs create private custody records.
+
+## Email connections from the terminal
+
+`maivn connections` signs in once with your Portal email and password (a private
+prompt, or one JSON line on stdin with `--credentials-stdin`), does one thing and
+signs out. It needs no API key and keeps no login. Every command prints one JSON
+document; a refusal prints a status line and one sentence of advice. Run any
+command with `--help` for its options. The common options are `--project-id`,
+`--email` and, where a connection is named, `--connection-id`.
+
+```bash
+# A forwarding address: forward mail from your own account to it.
+maivn connections create --project-id PROJECT --email you@example.com \
+  --name "Forwarded email" --kind email_forwarding
+
+# A mAIvn inbox that mAIvn receives mail for (no secret to keep).
+maivn connections create --project-id PROJECT --email you@example.com \
+  --name "Support inbox" --kind email_inbox --delivery platform
+
+# A Google or Microsoft mailbox: sign in on the Portal page it names, then it waits.
+maivn connections connect-mailbox --project-id PROJECT --email you@example.com \
+  --provider google --portal-url https://portal.example.com
+
+maivn connections list --project-id PROJECT --email you@example.com
+maivn connections status --project-id PROJECT --email you@example.com --connection-id ID
+maivn connections emails --project-id PROJECT --email you@example.com --connection-id ID
+maivn connections folders --project-id PROJECT --email you@example.com --connection-id ID
+maivn connections pause --project-id PROJECT --email you@example.com --connection-id ID
+maivn connections resume --project-id PROJECT --email you@example.com --connection-id ID
+maivn connections disconnect --project-id PROJECT --email you@example.com --connection-id ID
+```
+
+`--kind email_inbox` without `--delivery` still makes the inbox your own mail
+gateway posts to, with a one-time secret saved to `--secret-file`, as before.
+
+A mailbox is signed in to in the browser because the platform finishes a mailbox
+sign-in only in a browser signed in to mAIvn as you. `connect-mailbox` counts
+only a mailbox that was not in the project when it started; press Ctrl+C to stop
+waiting. Reconnecting a mailbox is done in the Portal. `folders` lists the IDs
+`agent.on_email(..., folder=...)` takes. `disconnect` is final and asks you to
+type `yes` unless you add `--yes`.
+
+`status` adds `health_reason` when a mailbox is not being read:
+`reader_not_running` means mAIvn is not reading that provider's mailboxes right
+now, and `not_being_read` means mAIvn has not reached this mailbox for a while.
+Each row of `emails` adds `trigger_misses`: the triggers that did not start a
+run, each with the condition that did not hold (sender, folder, recipient,
+subject, body, attachment, or `none_matched`). These details are kept for 30
+days. Mail sent to a paused inbox or forwarding address is recorded with the
+reason `connection_paused` and starts nothing. Codes the CLI does not know yet
+are shown as received, with general words.

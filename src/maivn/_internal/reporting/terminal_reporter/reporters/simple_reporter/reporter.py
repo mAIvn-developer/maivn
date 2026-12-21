@@ -56,17 +56,20 @@ _TIER_DIRECTIVES = frozenset({'fast', 'balanced', 'max', 'ultra'})
 """Model directives that name a tier; ``auto`` and ``force`` defer to ``model``."""
 
 
-def _emit(text: str = '', *, end: str = '\n', flush: bool = False) -> None:
+def _emit(text: str = '', *, end: str = '\n') -> None:
     """Write text through the console encoding, replacing what it cannot represent.
 
     Windows consoles default to cp1252, so a single character outside it - an em-dash,
     a curly quote, an emoji - raised UnicodeEncodeError mid-stream and killed the run.
     Reporting is observation: printing a model's text must never be able to fail the
     invocation that produced it.
+
+    Every write is flushed. A pipe or a file buffers whole blocks, so an unflushed
+    progress line reached its reader only with the first streamed text, seconds late.
     """
     encoding = getattr(sys.stdout, 'encoding', None) or 'utf-8'
     safe = text.encode(encoding, errors='replace').decode(encoding, errors='replace')
-    print(safe, end=end, flush=flush)
+    print(safe, end=end, flush=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,7 +292,7 @@ class SimpleReporter(BaseReporter):
 
     def _render_stream_text(self, text: str) -> None:
         """Print raw streamed content and track whether the line is still open."""
-        _emit(text, end='', flush=True)
+        _emit(text, end='')
         self._stream_open = not text.endswith('\n')
 
     def _break_stream(self) -> None:

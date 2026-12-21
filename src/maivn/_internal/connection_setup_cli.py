@@ -15,6 +15,13 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from maivn._internal.config import LOCAL_BASE_URL, local_tool_base_url
+from maivn._internal.connection_manage_cli import (
+    run_disconnect,
+    run_list,
+    run_pause,
+    run_resume,
+)
+from maivn._internal.connection_session_cli import offered_email_kinds
 from maivn._internal.connection_setup_file import PrivateSetupFile
 from maivn._internal.connection_setup_http import (
     HumanSetupSession,
@@ -22,12 +29,14 @@ from maivn._internal.connection_setup_http import (
     refuse,
     safe_origin,
 )
+from maivn._internal.email_connection_cli import run_emails, run_folders, run_status
+from maivn._internal.email_mailbox_cli import run_connect_mailbox
 from maivn._internal.send_test_cli import run_send_test
 from maivn._internal.slack_setup import add_slack_options, slack_fields
 from maivn._internal.webhook_secret_cli import run_webhook_secret
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
 MINTING_KINDS = frozenset(
     {
@@ -47,6 +56,19 @@ PRIVATE_FIELDS = {
     'discord_output': 'endpoint_url',
 }
 SETUP_KINDS = sorted(MINTING_KINDS | PRIVATE_FIELDS.keys() | {'discord_webhook'})
+# The forwarding address: no secret, and offered only where the platform can route it.
+FORWARDING_KIND = 'email_forwarding'
+# Accepted only to say how a mailbox is connected instead: it needs a browser sign-in.
+MAILBOX_SETUP_KINDS = ('google_mailbox', 'microsoft_mailbox')
+EMAIL_NEXT_STEPS = {
+    'email_forwarding': 'In your mail account, add a forwarding rule that sends the mail you '
+    'want to the email_address above. If your mail provider sends a confirmation message '
+    'first, run maivn connections status to read it, then follow it. Then create an email '
+    'trigger to choose which forwarded messages start an agent.',
+    'platform_inbox': 'Send or forward the email you want to the email_address above, then '
+    'create an email trigger to choose which messages start an agent.',
+}
+EXIT_STOPPED = 130
 MAX_PRIVATE_INPUT = 8192
 MAX_NAME = 120
 MIN_EMAIL = 3
@@ -87,7 +109,21 @@ def _parser() -> argparse.ArgumentParser:
     )
     for name in ('project-id', 'email', 'name'):
         _ = parser.add_argument(f'--{name}', required=True)
-    _ = parser.add_argument('--kind', required=True, choices=SETUP_KINDS)
+    _ = parser.add_argument(
+        '--kind',
+        required=True,
+        choices=sorted([*SETUP_KINDS, FORWARDING_KIND, *MAILBOX_SETUP_KINDS]),
+        help='email_forwarding gives you an address to forward mail to. email_inbox makes a '
+        'mAIvn inbox; add --delivery platform so mAIvn receives its mail for you. For a Google '
+        'or Microsoft mailbox use maivn connections connect-mailbox.',
+    )
+    _ = parser.add_argument(
+        '--delivery',
+        choices=('platform', 'own_gateway'),
+        help='email_inbox only. platform: mAIvn receives the mail, no secret and no '
+        '--secret-file. own_gateway (the default when left out): your own mail gateway posts '
+        'the mail, signed with the one-time secret saved to --secret-file.',
+    )
     _ = parser.add_argument(
         '--secret-file',
         help='Required for minted secrets: new file in an owner-private directory; '
@@ -122,9 +158,11 @@ def _public_body(options: argparse.Namespace) -> dict[str, object]:
         refuse('invalid_public_metadata')
     if any(ord(char) < ASCII_SPACE for char in options.name + options.email):
         refuse('invalid_public_metadata')
-    if (options.kind in MINTING_KINDS) != bool(options.secret_file):
+    email_fields = _email_fields(options)
+    if _mints_secret(options) != bool(options.secret_file):
         refuse('minted_secret_requires_new_private_file')
     body: dict[str, object] = {'display_name': options.name, 'setup_kind': options.kind}
+    body.update(email_fields)
     if options.kind == 'stripe_webhook':
         if options.stripe_mode is None:
             refuse('stripe_mode_required')
@@ -134,6 +172,41 @@ def _public_body(options: argparse.Namespace) -> dict[str, object]:
     body.update(slack_fields(options))
     body.update(_discord_fields(options))
     return body
+
+
+def _email_fields(options: argparse.Namespace) -> dict[str, object]:
+    if options.kind in MAILBOX_SETUP_KINDS:
+        refuse('mailbox_needs_sign_in')
+    if options.delivery is None:
+        return {}
+    if options.kind != 'email_inbox':
+        refuse('delivery_requires_email_inbox')
+    return {'delivery': options.delivery}
+
+
+def _mints_secret(options: argparse.Namespace) -> bool:
+    return options.kind in MINTING_KINDS and options.delivery != 'platform'
+
+
+def _email_method(options: argparse.Namespace) -> str | None:
+    """Name the email methods made here whose availability is checked first, as Studio does.
+
+    The own-gateway inbox is left out so its released path stays exactly as it was.
+    """
+    if options.kind == FORWARDING_KIND:
+        return FORWARDING_KIND
+    if options.kind == 'email_inbox' and options.delivery == 'platform':
+        return 'platform_inbox'
+    return None
+
+
+def _require_offered(session: HumanSetupSession, options: argparse.Namespace) -> None:
+    method = _email_method(options)
+    if method is None:
+        return
+    kind = 'email_inbox' if method == 'platform_inbox' else method
+    if kind not in offered_email_kinds(session, options.project_id):
+        refuse('email_method_unavailable')
 
 
 def _discord_fields(options: argparse.Namespace) -> dict[str, object]:
@@ -238,7 +311,7 @@ def _receipt(
         'callback_url': callback,
         'status': 'created',
     }
-    if setup_kind == 'email_inbox':
+    if setup_kind in {'email_inbox', 'email_forwarding'}:
         receipt.update(_email_receipt(connection))
     return receipt
 
@@ -335,7 +408,7 @@ def _failure_advice(stage: str, status: int | None) -> None:
         HTTPStatus.SERVICE_UNAVAILABLE: 'The platform is unavailable. '
         'Check its status before retrying.',
     }
-    advice = advice_by_status.get(status)
+    advice = _EMAIL_STAGE_ADVICE.get(stage, advice_by_status.get(status))
     if advice is None and stage == 'setup_failed':
         advice = 'Check the selected private directory and input. Run '
         advice += 'maivn connections create --help for the required fields.'
@@ -344,6 +417,15 @@ def _failure_advice(stage: str, status: int | None) -> None:
         advice += 'Install curl or use an HTTPS platform URL.'
     if advice is not None:
         sys.stderr.write(advice + '\n')
+
+
+_EMAIL_STAGE_ADVICE = {
+    'mailbox_needs_sign_in': 'A Google or Microsoft mailbox is connected by signing in to it. '
+    'Run maivn connections connect-mailbox --provider google (or microsoft) instead.',
+    'delivery_requires_email_inbox': '--delivery applies only to --kind email_inbox.',
+    'email_method_unavailable': 'This platform does not offer this way of receiving email '
+    'right now. Nothing was created.',
+}
 
 
 def _cleanup(session: HumanSetupSession | None, destination: PrivateSetupFile | None) -> None:
@@ -365,19 +447,9 @@ def run_connections(args: Sequence[str]) -> None:
     """Create once, save a minted secret privately, and always attempt logout."""
     parser = _parser()
     if not args or args[0] in {'-h', '--help'}:
-        parser.print_help()
-        sys.stdout.write(
-            '\nAlso: maivn connections webhook-secret creates or rotates the vault:// '
-            'signing secret an on_webhook trigger verifies (see its --help).\n'
-            'Also: maivn connections send-test signs one sample delivery and posts it to a '
-            'connection or on_webhook trigger receiver, hosted or local (see its --help).\n'
-        )
+        _print_overview(parser)
         return
-    if args[0] == 'webhook-secret':
-        run_webhook_secret(args[1:])
-        return
-    if args[0] == 'send-test':
-        run_send_test(args[1:])
+    if _run_other_operation(args):
         return
     if args[0] != 'create':
         parser.error('unsupported operation')
@@ -398,6 +470,7 @@ def run_connections(args: Sequence[str]) -> None:
         secrets = list(private.values())
         session.login(options.email, private['password'])
         body.update({key: value for key, value in private.items() if key != 'password'})
+        _require_offered(session, options)
         csrf = session.csrf()
         attempted = True
         issued = session.request(
@@ -424,4 +497,61 @@ def run_connections(args: Sequence[str]) -> None:
     finally:
         _cleanup(session, destination)
         private.clear()
+    method = _email_method(options)
+    if method is not None:
+        receipt['next_step'] = EMAIL_NEXT_STEPS[method]
     _safe_output(receipt, secrets)
+
+
+def _print_overview(parser: argparse.ArgumentParser) -> None:
+    parser.print_help()
+    sys.stdout.write(
+        '\nAlso: maivn connections webhook-secret creates or rotates the vault:// '
+        'signing secret an on_webhook trigger verifies (see its --help).\n'
+        'Also: maivn connections send-test signs one sample delivery and posts it to a '
+        'connection or on_webhook trigger receiver, hosted or local (see its --help).\n'
+        '\nEmail and other connections, each with its own --help:\n'
+        '  maivn connections connect-mailbox  connect a Google or Microsoft mailbox '
+        '(sign-in in your browser)\n'
+        "  maivn connections list             list a project's connections\n"
+        '  maivn connections status           show whether an email connection is '
+        'receiving mail\n'
+        '  maivn connections emails           show the newest emails it received and '
+        'the runs they started\n'
+        "  maivn connections folders          list a mailbox's folders or labels for "
+        'the folder= filter\n'
+        '  maivn connections pause            pause a connection\n'
+        '  maivn connections resume           resume a paused connection\n'
+        '  maivn connections disconnect       disconnect a connection for good\n'
+    )
+
+
+def _run_other_operation(args: Sequence[str]) -> bool:
+    """Run any operation other than create; return False when the name is not one."""
+    if args[0] == 'webhook-secret':
+        run_webhook_secret(args[1:])
+        return True
+    if args[0] == 'send-test':
+        run_send_test(args[1:])
+        return True
+    operation = _OPERATIONS.get(args[0])
+    if operation is None:
+        return False
+    try:
+        operation(args[1:])
+    except KeyboardInterrupt:
+        sys.stderr.write(json.dumps({'status': 'stopped', 'http_status': None}) + '\n')
+        raise SystemExit(EXIT_STOPPED) from None
+    return True
+
+
+_OPERATIONS: dict[str, Callable[[Sequence[str]], None]] = {
+    'connect-mailbox': run_connect_mailbox,
+    'list': run_list,
+    'status': run_status,
+    'emails': run_emails,
+    'folders': run_folders,
+    'pause': run_pause,
+    'resume': run_resume,
+    'disconnect': run_disconnect,
+}

@@ -462,6 +462,10 @@ class RedactionPreviewResponse(ContractPreviewResponse):
             return
         messages = cast('list[Message]', context['messages'])
         extra = cast('list[Attachment]', context['attachments'])
+        # Released platforms attach request-level files to message 0, newer ones to the first
+        # non-system message. Either index is accepted; the entry's attachment_id naming a
+        # request-level attachment is what ties it to them.
+        extra_index = next((i for i, m in enumerate(messages) if m.role != 'system'), 0)
         for index, entry in enumerate(self.inputs):
             if entry.message_index is None or entry.message_index >= len(messages):
                 continue
@@ -474,7 +478,7 @@ class RedactionPreviewResponse(ContractPreviewResponse):
                 )
             elif entry.kind == 'attachment':
                 candidates = list(message.attachments or [])
-                if entry.message_index == 0:
+                if entry.message_index in {0, extra_index}:
                     candidates.extend(extra)
                 attachment = next(
                     (a for a in candidates if a.attachment_id == entry.attachment_id), None

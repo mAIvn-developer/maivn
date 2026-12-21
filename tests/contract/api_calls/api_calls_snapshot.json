@@ -434,6 +434,547 @@
   },
   {
    "body": null,
+   "driver": "email_connect_mailbox_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connect_mailbox_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connect_mailbox_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connect_mailbox_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connect_mailbox_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections/email/methods",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connect_mailbox_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/logout",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_create_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_create_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_create_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_create_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_create_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_create_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_create_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections/email/methods",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_create_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections/email/methods",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_create_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/logout",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_create_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/logout",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "DELETE",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections/conn_1",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/auth/csrf",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections/conn_1",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections/conn_1",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections/conn_1",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections/conn_1",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections/conn_1/email-deliveries",
+   "query": [
+    "limit"
+   ],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections/conn_1/email-status",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections/conn_1/mail-folders",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/logout",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/logout",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/logout",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/logout",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/logout",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/logout",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/logout",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
    "driver": "memory_enrichments",
    "enumerated": [
     "$",
@@ -13003,6 +13544,21 @@
   },
   {
    "body": {
+    "delivery": "string",
+    "display_name": "string",
+    "setup_kind": "string"
+   },
+   "driver": "email_connection_create_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 201
+  },
+  {
+   "body": {
     "description": "string",
     "id": "string",
     "name": "string",
@@ -13270,18 +13826,17 @@
   },
   {
    "body": {
-    "email": "string",
-    "password": "string",
-    "remember_me": "boolean"
+    "display_name": "string",
+    "setup_kind": "string"
    },
-   "driver": "connection_setup_cli",
+   "driver": "email_connection_create_cli",
    "enumerated": [],
    "method": "POST",
-   "path": "/v1/auth/login",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections",
    "query": [],
    "reads": [],
    "response": "json",
-   "status": 200
+   "status": 201
   },
   {
    "body": {
@@ -13365,6 +13920,171 @@
     "remember_me": "boolean"
    },
    "driver": "connection_setup_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/login",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "email": "string",
+    "password": "string",
+    "remember_me": "boolean"
+   },
+   "driver": "connection_setup_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/login",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "email": "string",
+    "password": "string",
+    "remember_me": "boolean"
+   },
+   "driver": "email_connect_mailbox_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/login",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "email": "string",
+    "password": "string",
+    "remember_me": "boolean"
+   },
+   "driver": "email_connection_create_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/login",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "email": "string",
+    "password": "string",
+    "remember_me": "boolean"
+   },
+   "driver": "email_connection_create_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/login",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "email": "string",
+    "password": "string",
+    "remember_me": "boolean"
+   },
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/login",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "email": "string",
+    "password": "string",
+    "remember_me": "boolean"
+   },
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/login",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "email": "string",
+    "password": "string",
+    "remember_me": "boolean"
+   },
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/login",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "email": "string",
+    "password": "string",
+    "remember_me": "boolean"
+   },
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/login",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "email": "string",
+    "password": "string",
+    "remember_me": "boolean"
+   },
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/login",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "email": "string",
+    "password": "string",
+    "remember_me": "boolean"
+   },
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/auth/login",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "email": "string",
+    "password": "string",
+    "remember_me": "boolean"
+   },
+   "driver": "email_connection_manage_cli",
    "enumerated": [],
    "method": "POST",
    "path": "/v1/auth/login",
@@ -14498,6 +15218,32 @@
     "retrieval_action",
     "state"
    ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "status": "string"
+   },
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "PATCH",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections/conn_1",
+   "query": [],
+   "reads": [],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "status": "string"
+   },
+   "driver": "email_connection_manage_cli",
+   "enumerated": [],
+   "method": "PATCH",
+   "path": "/v1/projects/00000000-0000-4000-8000-000000000003/connections/conn_1",
+   "query": [],
+   "reads": [],
    "response": "json",
    "status": 200
   },

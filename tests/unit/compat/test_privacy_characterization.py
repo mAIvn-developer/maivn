@@ -8,6 +8,10 @@ entries, and the exact v2 message contract a ``RedactedMessage`` becomes.
 from __future__ import annotations
 
 import re
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from typing import Literal
 
 import pytest
 from pydantic import ValidationError
@@ -463,3 +467,76 @@ def test_redacted_message_coerces_attachment_dictionaries_into_the_contract() ->
             'content_hash': '8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4',
         },
     ]
+
+
+def _attachment_preview(
+    *,
+    roles: list[Literal['user', 'assistant', 'system', 'tool']],
+    index: int,
+    attachment_id: str = 'att-1',
+) -> RedactionPreviewResponse:
+    """Validate a preview whose only text attachment is the request-level one."""
+    from maivn._internal.compat.privacy import Attachment  # noqa: PLC0415
+    from maivn.messages import Message  # noqa: PLC0415
+
+    messages = [
+        Message(role=role, content='x', message_id=f'm{i}', ts='t') for i, role in enumerate(roles)
+    ]
+    extra = [
+        Attachment(
+            attachment_id='att-1',
+            filename='n.txt',
+            mime_type='text/plain',
+            inline_base64='TWFyaWEgTGVl',  # "Maria Lee"
+            size_bytes=9,
+            content_hash='0' * 64,
+        )
+    ]
+    return RedactionPreviewResponse.model_validate(
+        {
+            'inputs': [
+                {
+                    'kind': 'attachment',
+                    'status': 'redacted',
+                    'message_index': index,
+                    'attachment_id': attachment_id,
+                    'redacted_text': '[name]',
+                }
+            ],
+            'items': [
+                {
+                    'key': 'k',
+                    'placeholder': 'p',
+                    'pii_type': 'person',
+                    'source': 'detected',
+                    'input_index': 0,
+                    'spans': [{'start': 0, 'end': 5, 'redacted_start': 0, 'redacted_end': 6}],
+                }
+            ],
+        },
+        context={'messages': messages, 'attachments': extra},
+    )
+
+
+def test_originals_found_when_a_new_platform_places_entries_on_the_user_message() -> None:
+    """System prompt plus request-level attachment, entries at message 1."""
+    preview = _attachment_preview(roles=['system', 'user'], index=1)
+    assert preview.local_values() == {'k': ['Maria']}
+
+
+def test_originals_found_when_a_released_platform_places_entries_on_message_zero() -> None:
+    """Same request against a platform that still uses message 0."""
+    preview = _attachment_preview(roles=['system', 'user'], index=0)
+    assert preview.local_values() == {'k': ['Maria']}
+
+
+def test_originals_found_without_a_system_prompt() -> None:
+    """Without a system prompt the target stays message 0."""
+    preview = _attachment_preview(roles=['user'], index=0)
+    assert preview.local_values() == {'k': ['Maria']}
+
+
+def test_entries_naming_no_request_attachment_attach_nothing() -> None:
+    """An unknown attachment id raises nothing and yields no originals."""
+    preview = _attachment_preview(roles=['system', 'user'], index=1, attachment_id='other')
+    assert preview.local_values() == {}
