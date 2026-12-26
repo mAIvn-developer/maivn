@@ -23,6 +23,7 @@ from maivn import (
     toolset_options,
 )
 from maivn._internal.compat.decorators import TOOL_DEPENDENCIES_ATTR, ToolDependency
+from maivn._internal.tool_authority import registration_safety_labels
 
 
 def _agent(name: str = 'tooling') -> Agent:
@@ -122,14 +123,14 @@ def test_metadata_decorators_applied_to_the_builder_reach_the_tool_once() -> Non
 
 
 def test_permission_names_and_destructive_tags_from_registration() -> None:
-    """String permissions are lowercased; destructive flags tag the tool; unknown shapes drop."""
+    """String permissions are lowercased; destructive flags tag the tool."""
     agent = _agent()
 
     class Empty(BaseModel):
         pass
 
     _ = agent.add_tool(Empty, permissions='READ')
-    _ = agent.add_tool(len, permissions=5)
+    _ = agent.add_tool(len)
     _ = agent.add_tool(
         sorted,
         name='admin_sort',
@@ -143,6 +144,84 @@ def test_permission_names_and_destructive_tags_from_registration() -> None:
     assert (tools['len'].description or '').startswith('Return the number of items in a container.')
     assert tools['admin_sort'].metadata == {'permissions': ['read', 'admin']}
     assert tools['admin_sort'].tags == ('ops', 'read', 'admin', 'destructive')
+
+
+@pytest.mark.parametrize(
+    'permissions',
+    [
+        ['delete', 'read'],
+        ('READ', 'DELETE'),
+        {'read', 'delete'},
+        frozenset({'read', 'delete'}),
+        [PermissionFlag.DELETE, 'read'],
+        [PermissionSet(PermissionFlag.DELETE), 'read'],
+        PermissionFlag.READ | PermissionFlag.DELETE,
+        PermissionSet(PermissionFlag.READ | PermissionFlag.DELETE),
+    ],
+    ids=['list', 'tuple', 'set', 'frozenset', 'mixed', 'sets', 'flags', 'permission-set'],
+)
+def test_every_way_to_declare_permissions_means_the_same(permissions: object) -> None:
+    """A tool that deletes needs approval, however its author wrote that down."""
+
+    def drop(name: str) -> str:
+        """Drop one record."""
+        return name
+
+    direct, decorated = _agent(), _agent()
+    _ = direct.add_tool(drop, permissions=permissions)
+    _ = decorated.add_tool(toolify(permissions=permissions)(drop))
+    for agent in (direct, decorated):
+        (tool,) = agent.list_tools()
+        assert tool.metadata['permissions'] == ['read', 'delete']
+        assert registration_safety_labels(tool.metadata).requires_approval
+        assert 'destructive' in tool.tags
+
+
+@pytest.mark.parametrize(
+    ('permissions', 'error', 'named'),
+    [
+        (5, TypeError, 'int'),
+        (b'delete', TypeError, 'bytes'),
+        ({'delete': True}, TypeError, 'dict'),
+        (['read', 5], TypeError, 'int'),
+        ('remove', ValueError, 'remove'),
+        (['read', 'remove'], ValueError, 'remove'),
+    ],
+)
+def test_permissions_that_are_not_understood_are_refused(
+    permissions: object, error: type[Exception], named: str
+) -> None:
+    """Leaving one out would let the tool run without the approval its author expected."""
+    with pytest.raises(error, match=named):
+        _ = _agent().add_tool(len, permissions=permissions)
+
+
+def test_permissions_declared_in_several_places_all_count() -> None:
+    """A narrower second declaration does not lift the approval the first one asked for."""
+
+    def drop(name: str) -> str:
+        """Drop one record."""
+        return name
+
+    from_metadata, from_decorator = _agent(), _agent()
+    _ = from_metadata.add_tool(drop, permissions=['read'], metadata={'permissions': ['delete']})
+    _ = from_decorator.add_tool(toolify(permissions=['delete'])(drop), permissions=['read'])
+    for agent in (from_metadata, from_decorator):
+        (tool,) = agent.list_tools()
+        assert tool.metadata['permissions'] == ['read', 'delete']
+        assert registration_safety_labels(tool.metadata).requires_approval
+
+
+def test_an_object_that_lists_its_permissions_is_still_read() -> None:
+    """A permission set of the developer's own only needs ``to_list``."""
+
+    class Own:
+        def to_list(self) -> list[str]:
+            return ['DELETE']
+
+    agent = _agent()
+    _ = agent.add_tool(len, permissions=Own())
+    assert agent.list_tools()[0].metadata['permissions'] == ['delete']
 
 
 def test_nested_model_used_in_a_union_is_registered_but_not_injected() -> None:

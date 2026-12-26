@@ -7,27 +7,39 @@ class hierarchy and scope-specific execution defaults stay independent.
 
 from __future__ import annotations
 
+import contextlib
 from typing import TYPE_CHECKING, Literal, cast, overload
 
 from maivn._internal.api.async_stream import run_blocking
+from maivn._internal.claiming import RunReport
 from maivn._internal.compat.interrupts import (
     FollowupInputHandler,
     FollowupQuestionsConfig,
     default_terminal_followup,
 )
 from maivn._internal.compat.invocation import EventInvocationBuilder, run_abatch, run_batch
+from maivn._internal.compat.logging import get_logger
+from maivn._internal.models import RunOptions
 from maivn._internal.scope.followup import FollowupInvocationBuilder
 from maivn._internal.scope.options import messages_with_system_prompt
 from maivn._internal.scope.preparation import merge_system_tools_config
 from maivn._internal.scope.skill_authoring import append_unique
 from maivn._internal.scope.tools import compile_scope_tools
+from maivn._internal.serving import (
+    HEARTBEAT_INTERVAL_SECONDS,
+    ServingSession,
+    build_serving_manifest,
+    resolve_project_id,
+)
 from maivn._internal.thread import BoundThread
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Generator, Iterable, Mapping
 
+    from maivn_contracts.agents import ServingTransport
     from pydantic import BaseModel
 
+    from maivn._internal.claiming import ClaimedWork, ClaimListener, WorkRunner
     from maivn._internal.client import Client
     from maivn._internal.compat.options import SystemToolsConfig
     from maivn._internal.compat.privacy import DocumentAdjustmentResponse, RedactionPreviewResponse
@@ -39,7 +51,6 @@ if TYPE_CHECKING:
         ApprovalDecision,
         InvokeResponse,
         JsonObject,
-        RunOptions,
         StreamEvent,
         ThreadAccepted,
         ThreadState,
@@ -47,7 +58,11 @@ if TYPE_CHECKING:
     )
     from maivn._internal.scope.agent import Agent
     from maivn._internal.scope.swarm import Swarm
+    from maivn._internal.serving import ServingListener
     from maivn.messages import SdkMessagesInput
+
+
+_RESPOND_TO_A_NO_URL = 'https://developer.maivn.io/docs/tools#respond-to-a-no'
 
 
 def _client(scope: Agent | Swarm) -> Client:
@@ -398,3 +413,152 @@ def attach_skill(self: Agent | Swarm, skill_id: str) -> str:
     """Pin one stored skill for explicit injection on future runs."""
     append_unique(self.attached_skill_ids, skill_id)
     return skill_id
+
+
+def serving(
+    self: Agent | Swarm,
+    *,
+    project_id: str | None = None,
+    agent_id: str | None = None,
+    version: int | None = None,
+    transport: ServingTransport = 'worker',
+    endpoint_url: str | None = None,
+    heartbeat_interval_seconds: float = HEARTBEAT_INTERVAL_SECONDS,
+    listener: ServingListener | None = None,
+    runner: WorkRunner | None = None,
+    claim_listener: ClaimListener | None = None,
+    client: Client | None = None,
+) -> ServingSession:
+    """Build the serving session this process would announce, without announcing.
+
+    Useful when serving has to be composed with other work
+    (``async with agent.serving(...):``); :meth:`serve` is the whole-process
+    form. Identity defaults to this scope's ``agent_id`` (or name) and
+    ``version``, shared with its trigger declarations. Per-session overrides
+    do not retarget triggers that have already been declared or registered.
+
+    ``runner`` is what a claimed fire is actually run against. It defaults
+    to this agent or swarm, which is the only sensible answer for the worker
+    transport: the process announced it, so the work belongs to it.
+    A webhook-transport process receives its work as a signed push instead,
+    so it takes no runner and never claims.
+
+    ``client`` is who *announces*, which is not always who *runs*. It
+    defaults to this agent's own client, the right answer for `maivn serve`
+    in a developer's environment. It exists because Studio serves an app it
+    has open from its own process: the announcement is then Studio's - its
+    credential, its heartbeat, its lifetime - while the agent keeps running
+    against whatever client the app gave it.
+
+    Without the override an app whose client is a stub cannot be served at
+    all. The bundled sample is exactly that: a `MockTransport` over a fake
+    key, and because a Client shares one transport across every origin
+    unless told otherwise, its announcement never left the process. It came
+    back as the stub's own 404, indistinguishable from the server
+    refusing a stranger.
+    """
+    resolved_runner = runner
+    if resolved_runner is None and transport == 'worker':
+        resolved_runner = self._claimed_work_runner  # pyright: ignore[reportPrivateUsage] - scope implementation.
+    announcing = client if client is not None else _client(self)
+    scope_id = self._scope_id  # pyright: ignore[reportPrivateUsage] - scope implementation.
+    return ServingSession(
+        announcing,
+        project_id=resolve_project_id(project_id, announcing.config),
+        manifest=build_serving_manifest(
+            self,
+            agent_id=agent_id if agent_id is not None else scope_id,
+            version=self.version if version is None else version,
+            transport=transport,
+            endpoint_url=endpoint_url,
+        ),
+        heartbeat_interval_seconds=heartbeat_interval_seconds,
+        listener=listener,
+        runner=resolved_runner,
+        claim_listener=claim_listener,
+    )
+
+
+async def claimed_work_runner(self: Agent | Swarm, work: ClaimedWork) -> RunReport:
+    """Run one claimed fire against this agent or swarm and return what it produced.
+
+    The platform hands over an event and the message binding the trigger
+    declared; the binding is rendered here because only this process can -
+    the instructions, the tools and any callable the binding names all live
+    here. Correlation travels as ``thread_id`` so a trigger that fires
+    repeatedly for one session continues that conversation instead of
+    starting a new one each time.
+
+    The run is named after the fire and the claim it was handed out under, so
+    the platform finds this run's record, not that of another run in the same
+    conversation. A second attempt has another claim and so a name of its own.
+
+    The usage goes back with the answer. A served run persists in the
+    ledger like any other and meters like any other, and this process is
+    the only one that can see what the run consumed - the tokens were spent
+    here, against whatever client this agent holds. The platform records
+    the number as self-attested, because that is what it is.
+    """
+    response = await self.ainvoke(
+        work.messages(),
+        thread_id=work.session_id,
+        options=RunOptions(invocation_id=f'{work.invocation_id}-{work.claim_token}'),
+    )
+    if response.output_withheld:
+        names = dict.fromkeys(refused.tool for refused in response.refused_tools)
+        # The run is done: an application's own log handler must not turn it into a failure.
+        with contextlib.suppress(Exception):
+            get_logger().warning(
+                'The answer of run %s was not sent, because a person did not approve %s. '
+                'To send a message after a No, give the agent a final tool that writes it: %s',
+                work.session_id,
+                ', '.join(names) or 'a step',
+                _RESPOND_TO_A_NO_URL,
+            )
+    return RunReport(
+        output=response.response,
+        usage=response.usage,
+        output_withheld=response.output_withheld,
+    )
+
+
+async def serve(
+    self: Agent | Swarm,
+    *,
+    project_id: str | None = None,
+    agent_id: str | None = None,
+    version: int | None = None,
+    transport: ServingTransport = 'worker',
+    endpoint_url: str | None = None,
+    heartbeat_interval_seconds: float = HEARTBEAT_INTERVAL_SECONDS,
+    listener: ServingListener | None = None,
+    runner: WorkRunner | None = None,
+    claim_listener: ClaimListener | None = None,
+) -> None:
+    """Announce this agent or swarm to the platform and serve it until stopped.
+
+    A swarm is served as one unit: each fire is one run of the whole roster.
+
+    We do not host agents: this process is the agent, so publishing a
+    version means announcing that it is running here and heartbeating until
+    it is not. The platform learns an identity and a fingerprint of the
+    runnable definition; the instructions, model settings and tool schemas
+    never leave.
+
+    On the worker transport - the default - this also claims the work the
+    agent's triggers produce, runs it here, and reports the result. Nothing
+    is pushed at this process; it asks. Returns after a clean stop, which is
+    also what Ctrl-C produces: the DELETE goes out on the way past, and a
+    fire taken but not finished is handed back rather than lost.
+    """
+    await self.serving(
+        project_id=project_id,
+        agent_id=agent_id,
+        version=version,
+        transport=transport,
+        endpoint_url=endpoint_url,
+        heartbeat_interval_seconds=heartbeat_interval_seconds,
+        listener=listener,
+        runner=runner,
+        claim_listener=claim_listener,
+    ).run()

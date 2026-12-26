@@ -83,6 +83,38 @@ class ToolBlockedError(MaivnSDKError):
         super().__init__(cleaned)
 
 
+class RunRefusedError(MaivnSDKError):
+    """Raise from a tool when the person it asked said no.
+
+    The call fails with the code ``tool_refused_by_person``, and the run continues,
+    so the model can answer. A model that calls the tool gets the code, not the
+    reason; a swarm member whose input the tool provides does see the reason. The
+    answer stays in the run's history and is not delivered, unless a later call to
+    this tool succeeds or, when this is not a final tool, a later call to the
+    agent's final tool does. A final tool the run is forced to call, or that the
+    platform runs by itself, does not count. A tool that returns a result instead
+    counts as successful.
+
+    The reason is plain text for your own code, such as an ``after_execute`` hook,
+    and must not contain private values. A ``before_execute`` hook refuses a call with
+    :class:`ToolBlockedError` instead.
+    """
+
+    sdk_error_code = 'tool_refused_by_person'
+
+    def __init__(self, reason: str) -> None:
+        """Create the refusal; ``reason`` must be non-blank plain text."""
+        if not isinstance(reason, str):  # pyright: ignore[reportUnnecessaryIsInstance] - runtime guard.
+            message = 'RunRefusedError reason must be a string'
+            raise TypeError(message)
+        cleaned = reason.strip()
+        if not cleaned:
+            message = 'RunRefusedError reason must not be blank'
+            raise ValueError(message)
+        self.reason = cleaned
+        super().__init__(cleaned)
+
+
 class MaivnHTTPError(MaivnSDKError):
     """Raised for typed non-2xx mAIvn API responses.
 
@@ -178,5 +210,6 @@ __all__ = [
     'MaivnHTTPError',
     'MaivnSDKError',
     'ResourceRegistrationError',
+    'RunRefusedError',
     'ToolBlockedError',
 ]

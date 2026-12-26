@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import builtins
 import hashlib
+import logging
 import platform
 import subprocess
 import sys
@@ -54,7 +55,7 @@ MAIN_HELP = (
 SERVE_HELP = (
     'Usage: maivn serve <module|path.py>[:attribute] [options]\n'
     '\n'
-    'Announce a locally running agent to the platform and keep it announced.\n'
+    'Announce a locally running agent or swarm to the platform and keep it announced.\n'
     'The agent runs here, in this process. The platform learns its identity\n'
     'and a fingerprint of its definition, never the definition itself.\n'
     '\n'
@@ -732,3 +733,21 @@ def test_dev_tunnel_refuses_an_unsafe_connection_id_before_listening(
         'or digit and containing only ASCII letters, digits, ., _, : and -.\n',
     )
     assert launched == []
+
+
+@pytest.mark.parametrize('configured', [False, True], ids=['plain', 'own-logging'])
+def test_serve_prints_sdk_warnings_unless_the_module_set_up_logging(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], *, configured: bool
+) -> None:
+    """A warning reaches the terminal once, and never twice for a module that logs itself."""
+    logger = logging.getLogger('maivn')
+    monkeypatch.setattr(logger, 'handlers', [])
+    monkeypatch.setattr(
+        logging.getLogger(), 'handlers', [logging.NullHandler()] if configured else []
+    )
+
+    cli._show_sdk_warnings()  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    logger.warning('The answer was not sent.')
+    logger.info('routine')
+
+    assert capsys.readouterr().err == ('' if configured else '[WARNING] The answer was not sent.\n')

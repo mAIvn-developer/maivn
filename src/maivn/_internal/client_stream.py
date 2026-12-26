@@ -11,6 +11,7 @@ import itertools
 import logging
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from http import HTTPStatus
 from types import MappingProxyType
@@ -34,6 +35,7 @@ from maivn._internal.artifact_image_context import InvocationArtifactImages
 from maivn._internal.artifacts import ArtifactsClient
 from maivn._internal.compat.decorators import (
     INTERRUPT_DEPENDENCIES_ATTR,
+    InputHandler,
     InterruptDependency,
 )
 from maivn._internal.decisions.session import current_tool_session
@@ -51,7 +53,11 @@ from maivn._internal.private_placeholders import (
 )
 from maivn._internal.reporting.context import get_current_reporter
 from maivn._internal.stream_delivery import StreamDelivery
-from maivn._internal.tool_authority import registration_safety_labels
+from maivn._internal.tool_authority import (
+    APPROVAL_PROMPT,
+    nobody_can_approve,
+    registration_safety_labels,
+)
 from maivn._internal.tool_files import intake_generated_file_outcome
 from maivn._internal.tool_runtime import HookFiring, LocalToolRuntime, collect_interrupt_value
 from maivn._internal.tracing import sdk_operation
@@ -789,6 +795,103 @@ def _without_sdk_approval_arguments(
     return stripped, cast('dict[str, object]', delivered)
 
 
+@dataclass(slots=True)
+class PendingToolApproval:
+    """One local call whose approval another surface collects and submits."""
+
+    tool_runtime: LocalToolRuntime
+    call: ToolCall
+    arguments_delivered: bool
+    # Yes answers sent and not refused; the consent stands while one of them does.
+    submitted: int = 0
+
+    def record(self) -> str:
+        """Let this one call run, and return the key that takes the consent back."""
+        self.submitted += 1
+        return self.tool_runtime.record_tool_approval(
+            self.call, arguments_delivered=self.arguments_delivered
+        )
+
+    def withdraw(self, key: str) -> None:
+        """Take back consent the platform did not accept, unless another Yes stands."""
+        self.submitted -= 1
+        if self.submitted == 0:
+            self.tool_runtime.withdraw_tool_approval(key)
+
+
+def _is_tool_approval(interrupt: Mapping[str, object]) -> bool:
+    return interrupt.get('argument_name', interrupt.get('arg_name')) == (
+        '__tool_approval__'
+    ) and str(interrupt.get('checkpoint_id')).startswith('tool-approval-')
+
+
+def _approval_request(
+    interrupt: Mapping[str, object],
+    tools: Sequence[ToolMetadata],
+    arguments: Mapping[str, object] | None,
+) -> tuple[ToolMetadata, ToolCall] | None:
+    """Return the local tool and the exact call an approval is about.
+
+    ``None`` when the request does not name one local tool set to ask, so an answer to
+    it can never authorize a different callable.
+    """
+    tool = next((tool for tool in tools if tool.name == interrupt.get('tool_name')), None)
+    if tool is None or registration_safety_labels(tool.metadata).approval_policy != 'ask':
+        return None
+    raw_call = interrupt.get('tool_call')
+    try:
+        call = ToolCall.model_validate(
+            {**cast('Mapping[str, object]', raw_call), 'arguments': arguments}
+            if arguments is not None and isinstance(raw_call, Mapping)
+            else raw_call
+        )
+    except ValidationError:
+        return None
+    if (
+        call.spec_ref.namespace != 'sdk'
+        or call.spec_ref.tool_id != tool.name
+        or call.spec_ref.version != 'v1'
+        or call.lineage.session_id != interrupt.get('session_id')
+        or interrupt.get('checkpoint_id')
+        != f'tool-approval-{call.lineage.session_id}-{call.call_id}'
+    ):
+        return None
+    return tool, call
+
+
+def _warn_nobody_can_approve(tool: ToolMetadata) -> None:
+    logger.warning(
+        "Refused a call to tool '%s': it has approval_policy='ask' but no approval_handler, "
+        'so nobody can approve it. Add an approval_handler to its metadata.',
+        tool.name,
+    )
+
+
+def _remember_studio_approval(
+    client: Client,
+    interrupt: Mapping[str, object] | None,
+    tools: Sequence[ToolMetadata],
+    arguments: Mapping[str, object] | None,
+    tool_runtime: LocalToolRuntime | None,
+) -> tuple[str, str] | None:
+    """Remember a call Studio is about to ask about, so its Yes counts here too."""
+    if interrupt is None or tool_runtime is None or not _is_tool_approval(interrupt):
+        return None
+    request = _approval_request(interrupt, tools, arguments)
+    if request is None:
+        return None
+    key = (str(interrupt.get('thread_id')), str(interrupt.get('checkpoint_id')))
+    client._pending_tool_approvals[key] = PendingToolApproval(  # noqa: SLF001 # pyright: ignore[reportPrivateUsage]
+        tool_runtime, request[1], arguments_delivered=arguments is not None
+    )
+    return key
+
+
+def _forget_studio_approvals(client: Client, keys: Sequence[tuple[str, str]]) -> None:
+    for key in keys:
+        client._pending_tool_approvals.pop(key, None)  # noqa: SLF001 # pyright: ignore[reportPrivateUsage]
+
+
 async def resolve_canonical_tool_interrupts(
     events: AsyncIterator[StreamEvent],
     *,
@@ -798,12 +901,21 @@ async def resolve_canonical_tool_interrupts(
     tool_runtime: LocalToolRuntime | None = None,
 ) -> AsyncIterator[StreamEvent]:
     """Resolve canonical tool-argument checkpoints while retaining the invoke stream."""
+    in_studio = (options.origin or '').casefold() == 'studio'
+    awaited_in_studio: list[tuple[str, str]] = []
     try:
         async for arrived in events:
             event, approval_arguments = _without_sdk_approval_arguments(arrived)
-            yield event
             interrupt = _canonical_interrupt(event, kind='tool_argument')
-            if interrupt is None or (options.origin or '').casefold() == 'studio':
+            # Before the event is yielded: Studio may answer as soon as it sees the question.
+            if in_studio and (
+                key := _remember_studio_approval(
+                    client, interrupt, tools, approval_arguments, tool_runtime
+                )
+            ):
+                awaited_in_studio.append(key)
+            yield event
+            if interrupt is None or in_studio:
                 continue
             tool_name = interrupt.get('tool_name')
             arg_name = interrupt.get('argument_name', interrupt.get('arg_name'))
@@ -814,9 +926,7 @@ async def resolve_canonical_tool_interrupts(
                 for value in (tool_name, arg_name, thread_id, checkpoint_id)
             ):
                 continue
-            approval = arg_name == '__tool_approval__' and str(checkpoint_id).startswith(
-                'tool-approval-'
-            )
+            approval = _is_tool_approval(interrupt)
             dependency = _interrupt_dependency_for(
                 tools,
                 tool_name=cast('str', tool_name),
@@ -824,36 +934,24 @@ async def resolve_canonical_tool_interrupts(
             )
             approval_call: ToolCall | None = None
             if approval:
-                tool = next((tool for tool in tools if tool.name == tool_name), None)
-                handler = tool.metadata.get('approval_handler') if tool is not None else None
-                if (
-                    tool is None
-                    or registration_safety_labels(tool.metadata).approval_policy != 'ask'
-                    or not callable(handler)
-                ):
+                request = _approval_request(interrupt, tools, approval_arguments)
+                if request is None:
                     continue
-                raw_call = interrupt.get('tool_call')
-                try:
-                    approval_call = ToolCall.model_validate(
-                        {**cast('Mapping[str, object]', raw_call), 'arguments': approval_arguments}
-                        if approval_arguments is not None and isinstance(raw_call, Mapping)
-                        else raw_call
+                tool, approval_call = request
+                if nobody_can_approve(tool.metadata):
+                    _warn_nobody_can_approve(tool)
+                    await client.asubmit_interrupt_response(
+                        cast('str', thread_id),
+                        cast('str', checkpoint_id),
+                        answer=False,
+                        responded_by=options.user_id,
+                        surface='sdk',
                     )
-                except ValidationError:
-                    continue
-                if (
-                    approval_call.spec_ref.namespace != 'sdk'
-                    or approval_call.spec_ref.tool_id != tool.name
-                    or approval_call.spec_ref.version != 'v1'
-                    or approval_call.lineage.session_id != interrupt.get('session_id')
-                    or checkpoint_id
-                    != f'tool-approval-{approval_call.lineage.session_id}-{approval_call.call_id}'
-                ):
                     continue
                 dependency = InterruptDependency(
                     arg_name='__tool_approval__',
-                    input_handler=handler,
-                    prompt='Approve this privileged tool invocation?',
+                    input_handler=cast('InputHandler', tool.metadata['approval_handler']),
+                    prompt=APPROVAL_PROMPT,
                     input_type='boolean',
                 )
             if dependency is None:
@@ -863,9 +961,7 @@ async def resolve_canonical_tool_interrupts(
             answer = await collect_interrupt_value(
                 dependency,
                 tool_name=cast('str', tool_name),
-                prompt_override=(
-                    'Approve this privileged tool invocation?' if approval else question
-                ),
+                prompt_override=APPROVAL_PROMPT if approval else question,
                 handler_context=(
                     {
                         'tool_name': approval_call.spec_ref.tool_id,
@@ -890,6 +986,7 @@ async def resolve_canonical_tool_interrupts(
                 surface='sdk',
             )
     finally:
+        _forget_studio_approvals(client, awaited_in_studio)
         await close_async_iterator(events)
 
 

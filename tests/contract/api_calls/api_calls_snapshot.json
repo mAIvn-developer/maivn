@@ -9570,7 +9570,9 @@
    "method": "POST",
    "path": "/v1/agent-work/claims/fire_1",
    "query": [],
-   "reads": [],
+   "reads": [
+    "resend_after_seconds"
+   ],
    "response": "json",
    "status": 200
   },
@@ -9592,7 +9594,9 @@
    "method": "POST",
    "path": "/v1/agent-work/claims/fire_1",
    "query": [],
-   "reads": [],
+   "reads": [
+    "resend_after_seconds"
+   ],
    "response": "json",
    "status": 200
   },
@@ -9613,7 +9617,9 @@
    "method": "POST",
    "path": "/v1/agent-work/claims/fire_1",
    "query": [],
-   "reads": [],
+   "reads": [
+    "resend_after_seconds"
+   ],
    "response": "json",
    "status": 200
   },
@@ -9630,7 +9636,9 @@
    "method": "POST",
    "path": "/v1/agent-work/claims/fire_1",
    "query": [],
-   "reads": [],
+   "reads": [
+    "resend_after_seconds"
+   ],
    "response": "json",
    "status": 200
   },
@@ -9647,7 +9655,9 @@
    "method": "POST",
    "path": "/v1/agent-work/claims/fire_1",
    "query": [],
-   "reads": [],
+   "reads": [
+    "resend_after_seconds"
+   ],
    "response": "json",
    "status": 200
   },
@@ -9664,7 +9674,9 @@
    "method": "POST",
    "path": "/v1/agent-work/claims/fire_1",
    "query": [],
-   "reads": [],
+   "reads": [
+    "resend_after_seconds"
+   ],
    "response": "json",
    "status": 200
   },
@@ -9681,7 +9693,9 @@
    "method": "POST",
    "path": "/v1/agent-work/claims/fire_1",
    "query": [],
-   "reads": [],
+   "reads": [
+    "resend_after_seconds"
+   ],
    "response": "json",
    "status": 200
   },
@@ -9698,7 +9712,9 @@
    "method": "POST",
    "path": "/v1/agent-work/claims/fire_1",
    "query": [],
-   "reads": [],
+   "reads": [
+    "resend_after_seconds"
+   ],
    "response": "json",
    "status": 200
   },

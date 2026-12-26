@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from enum import Flag, auto
-from typing import TYPE_CHECKING, ClassVar
+from typing import TYPE_CHECKING, ClassVar, cast
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -136,6 +136,53 @@ class PermissionSet:
         return f'PermissionSet({self.to_list()!r})'
 
 
+def declared_permission_names(permissions: object | None) -> list[str]:
+    """Return the names a tool declared, in canonical order; raise when any is not understood.
+
+    What a tool may do decides whether a person is asked, so nothing is left out silently.
+    """
+    if permissions is None:
+        return []
+    to_list = getattr(permissions, 'to_list', None)
+    if callable(to_list):
+        permissions = to_list()
+    if isinstance(permissions, PermissionFlag):
+        return PermissionSet(permissions).to_list()
+    if isinstance(permissions, str):
+        names = [permissions.lower()]
+    elif isinstance(permissions, list | tuple | set | frozenset):
+        items = cast('Iterable[object]', permissions)
+        names = [name for item in items for name in _names_of_item(item)]
+    else:
+        raise TypeError(_not_understood(permissions))
+    unknown = sorted(set(names) - NAME_TO_PERMISSION_FLAG.keys())
+    if unknown:
+        known = ', '.join(NAME_TO_PERMISSION_FLAG)
+        message = f'unknown permissions {unknown!r}; use one or more of: {known}'
+        raise ValueError(message)
+    return PermissionSet.from_names(names).to_list()
+
+
+def merged_permission_names(*declarations: object | None) -> list[str]:
+    """Return every name declared in any of the places that describe one tool."""
+    return declared_permission_names(
+        [name for item in declarations for name in declared_permission_names(item)]
+    )
+
+
+def _names_of_item(item: object) -> list[str]:
+    if isinstance(item, str | PermissionFlag | PermissionSet):
+        return declared_permission_names(item)
+    raise TypeError(_not_understood(item))
+
+
+def _not_understood(value: object) -> str:
+    return (
+        f'permissions cannot be a {type(value).__name__}; use a PermissionSet, a name such as '
+        "'read', or a list, tuple or set of names"
+    )
+
+
 def require_permissions(granted: PermissionSet, required: PermissionSet | PermissionFlag) -> None:
     """Raise PermissionError if ``granted`` lacks any required flag."""
     required_set = required if isinstance(required, PermissionSet) else PermissionSet(required)
@@ -152,5 +199,7 @@ __all__ = [
     'PERMISSION_FLAG_NAMES',
     'PermissionFlag',
     'PermissionSet',
+    'declared_permission_names',
+    'merged_permission_names',
     'require_permissions',
 ]

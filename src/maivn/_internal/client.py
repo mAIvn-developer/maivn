@@ -16,6 +16,7 @@ from maivn_contracts.messages.redaction_preview import (
     RedactionPreviewApprovalRequest,
     RedactionPreviewEditRequest,
 )
+from maivn_contracts.runtime import BooleanInterruptResponse
 
 from maivn._internal.api.async_stream import (
     close_async_iterator,
@@ -140,6 +141,7 @@ if TYPE_CHECKING:
 
     from maivn_contracts.messages import Message
 
+    from maivn._internal.client_stream import PendingToolApproval
     from maivn._internal.inspection import LocalInspectionInvoke
     from maivn._internal.models import ToolMetadata
 
@@ -459,6 +461,7 @@ class Client:
             message = 'timeout and timeout_seconds must match when both are provided'
             raise ValueError(message)
         resolved_timeout = timeout_seconds if timeout_seconds is not None else timeout
+        self._pending_tool_approvals: dict[tuple[str, str], PendingToolApproval] = {}
         self._client_timezone = client_timezone
         if self._client_timezone is None and auto_detect_timezone:
             self._client_timezone = self._detect_system_timezone()
@@ -1288,8 +1291,24 @@ class Client:
             thread_id=thread_id,
             interrupt_id=interrupt_id,
         )
-        # Answering resumes a paused run, so it waits out the concurrent-job limit too.
-        return ThreadAccepted.model_validate(await self._http().post_run_start(path, payload))
+        pending = self._pending_tool_approvals.get((thread_id, interrupt_id))
+        # Recorded first: the platform may start the call before this request returns.
+        consent = (
+            pending.record()
+            if pending is not None
+            and isinstance(typed_answer, BooleanInterruptResponse)
+            and typed_answer.value
+            else None
+        )
+        try:
+            # Answering resumes a paused run, so it waits out the concurrent-job limit too.
+            accepted = await self._http().post_run_start(path, payload)
+        except BaseException:
+            if pending is not None and consent is not None:
+                pending.withdraw(consent)
+            raise
+        self._pending_tool_approvals.pop((thread_id, interrupt_id), None)
+        return ThreadAccepted.model_validate(accepted)
 
     def session_usage(self, session_id: str) -> ProviderUsage:
         """Fetch provider-reported usage for a session and the work it started."""

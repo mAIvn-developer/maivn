@@ -21,17 +21,22 @@ from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from functools import lru_cache
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias
+from typing import TYPE_CHECKING, Final, Literal, Protocol, TypeAlias, cast
 from urllib.parse import quote
 from uuid import UUID, uuid4
 
 import httpx
-from maivn_contracts.agents import ServedVersion, ServingManifest, ServingTransport
+from maivn_contracts.agents import (
+    DefinitionDigest,
+    ServedVersion,
+    ServingManifest,
+    ServingTransport,
+)
 from maivn_contracts.agents.fingerprint import definition_digest
 
 from maivn.__version__ import __version__
@@ -76,6 +81,9 @@ MAX_RETRY_ATTEMPTS: Final = 5
 # A clean stop gets a much smaller budget: the process is leaving, and making a
 # developer watch fifteen seconds of retries after Ctrl-C is its own bug.
 STOP_RETRY_ATTEMPTS: Final = 2
+
+# The contract's own bound on `ServingManifest.tool_names`.
+MAX_DISPLAYED_TOOL_NAMES: Final = 256
 
 SERVING_TRANSPORTS: Final[tuple[ServingTransport, ...]] = ('worker', 'webhook')
 
@@ -153,17 +161,14 @@ def build_serving_manifest(
     and discards them.
     """
     _require_transport_pairing(transport, endpoint_url)
+    members = _roster(scope)
     tool_names = tuple(tool.name for tool in scope.compile_tools())
-    digest = definition_digest(
-        instructions=instruction_text(scope.system_prompt),
-        # Mirrors `ModelSettings.response`, the one model setting an
-        # SDK-authored scope carries today. Adding a key here silently changes
-        # every fingerprint at once, so it belongs with a FINGERPRINT_ALGORITHM
-        # bump rather than a quiet edit - otherwise an algorithm change reads as
-        # every agent drifting on the same day.
-        model={'response': scope.model},
-        tool_names=tool_names,
-    )
+    digest = _definition_digest(scope, tool_names)
+    if members:
+        # One name per tool, however many members share it, within the contract's
+        # limit for this display-only list. The digest above covers every tool.
+        shown = (*tool_names, *(tool.name for m in members for tool in m.compile_tools()))
+        tool_names = tuple(dict.fromkeys(shown))[:MAX_DISPLAYED_TOOL_NAMES]
     return ServingManifest(
         agent_id=agent_id,
         version=version,
@@ -174,6 +179,38 @@ def build_serving_manifest(
         tool_names=tool_names,
         endpoint_url=endpoint_url,
         sdk_version=__version__,
+    )
+
+
+def _roster(scope: ServableScope) -> Sequence[ServableScope]:
+    """Return a Swarm's member agents, or nothing for a single agent."""
+    return cast('Sequence[ServableScope]', getattr(scope, 'agents', ()))
+
+
+def _definition_digest(scope: ServableScope, tool_names: tuple[str, ...]) -> DefinitionDigest:
+    """Fingerprint one scope, and for a Swarm every member with it."""
+    # Mirrors `ModelSettings.response`, the one model setting an SDK-authored
+    # scope carries today. Adding a key here silently changes every fingerprint
+    # at once, so it belongs with a FINGERPRINT_ALGORITHM bump rather than a
+    # quiet edit - otherwise an algorithm change reads as every agent drifting
+    # on the same day. `members` is safe: only a Swarm has it, and no Swarm
+    # could be served before it existed.
+    model: dict[str, object] = {'response': scope.model}
+    members = _roster(scope)
+    if members:
+        model['members'] = sorted(
+            (
+                member.name,
+                _definition_digest(
+                    member, tuple(tool.name for tool in member.compile_tools())
+                ).value,
+            )
+            for member in members
+        )
+    return definition_digest(
+        instructions=instruction_text(scope.system_prompt),
+        model=model,
+        tool_names=tool_names,
     )
 
 

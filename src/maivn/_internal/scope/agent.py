@@ -7,7 +7,6 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, cast
 
 from maivn._internal.api.async_stream import run_blocking
-from maivn._internal.claiming import RunReport
 from maivn._internal.client import Client
 from maivn._internal.compat.invocation import (
     StructuredOutputInvocationBuilder,
@@ -90,12 +89,6 @@ from maivn._internal.scope.types import (
     SkillSpec,
     ToolSpec,
 )
-from maivn._internal.serving import (
-    HEARTBEAT_INTERVAL_SECONDS,
-    ServingSession,
-    build_serving_manifest,
-    resolve_project_id,
-)
 from maivn._internal.stream_response import response_with_thread_id
 
 if TYPE_CHECKING:
@@ -108,11 +101,9 @@ if TYPE_CHECKING:
     )
     from pathlib import Path
 
-    from maivn_contracts.agents import ServingTransport
     from maivn_contracts.messages import Message
     from pydantic import BaseModel
 
-    from maivn._internal.claiming import ClaimedWork, ClaimListener, WorkRunner
     from maivn._internal.compat.mcp import MCPServer
     from maivn._internal.compat.privacy import (
         PrivateData,
@@ -126,7 +117,6 @@ if TYPE_CHECKING:
         ThreadAccepted,
         ToolMetadata,
     )
-    from maivn._internal.serving import ServingListener
     from maivn._internal.skills import (
         Skill,
         SkillSet,
@@ -239,6 +229,9 @@ class Agent:
     compile_tools = shared.compile_tools
     resolve_system_tools_config = shared.resolve_system_tools_config
     attach_skill = shared.attach_skill
+    serving = shared.serving
+    serve = shared.serve
+    _claimed_work_runner = shared.claimed_work_runner
 
     @refuse_removed_keywords('Agent.invoke()', REMOVED_CALL_SETTINGS)
     def invoke(
@@ -911,126 +904,6 @@ class Agent:
         """Opt into automatic skill retrieval on future runs."""
         self._auto_skills = build_auto_skills(query=query, limit=limit)
         return self
-
-    def serving(
-        self,
-        *,
-        project_id: str | None = None,
-        agent_id: str | None = None,
-        version: int | None = None,
-        transport: ServingTransport = 'worker',
-        endpoint_url: str | None = None,
-        heartbeat_interval_seconds: float = HEARTBEAT_INTERVAL_SECONDS,
-        listener: ServingListener | None = None,
-        runner: WorkRunner | None = None,
-        claim_listener: ClaimListener | None = None,
-        client: Client | None = None,
-    ) -> ServingSession:
-        """Build the serving session this process would announce, without announcing.
-
-        Useful when serving has to be composed with other work
-        (``async with agent.serving(...):``); :meth:`serve` is the whole-process
-        form. Identity defaults to this agent's ``agent_id`` (or name) and
-        ``version``, shared with its trigger declarations. Per-session overrides
-        do not retarget triggers that have already been declared or registered.
-
-        ``runner`` is what a claimed fire is actually run against. It defaults
-        to this agent, which is the only sensible answer for the worker
-        transport: the process announced this agent, so the work belongs to it.
-        A webhook-transport process receives its work as a signed push instead,
-        so it takes no runner and never claims.
-
-        ``client`` is who *announces*, which is not always who *runs*. It
-        defaults to this agent's own client, the right answer for `maivn serve`
-        in a developer's environment. It exists because Studio serves an app it
-        has open from its own process: the announcement is then Studio's - its
-        credential, its heartbeat, its lifetime - while the agent keeps running
-        against whatever client the app gave it.
-
-        Without the override an app whose client is a stub cannot be served at
-        all. The bundled sample is exactly that: a `MockTransport` over a fake
-        key, and because a Client shares one transport across every origin
-        unless told otherwise, its announcement never left the process. It came
-        back as the stub's own 404, indistinguishable from the server
-        refusing a stranger.
-        """
-        resolved_runner = runner
-        if resolved_runner is None and transport == 'worker':
-            resolved_runner = self._claimed_work_runner
-        announcing = client if client is not None else self._client
-        return ServingSession(
-            announcing,
-            project_id=resolve_project_id(project_id, announcing.config),
-            manifest=build_serving_manifest(
-                self,
-                agent_id=agent_id if agent_id is not None else self._scope_id,
-                version=self.version if version is None else version,
-                transport=transport,
-                endpoint_url=endpoint_url,
-            ),
-            heartbeat_interval_seconds=heartbeat_interval_seconds,
-            listener=listener,
-            runner=resolved_runner,
-            claim_listener=claim_listener,
-        )
-
-    async def _claimed_work_runner(self, work: ClaimedWork) -> RunReport:
-        """Run one claimed fire against this agent and return what it produced.
-
-        The platform hands over an event and the message binding the trigger
-        declared; the binding is rendered here because only this process can -
-        the instructions, the tools and any callable the binding names all live
-        here. Correlation travels as ``thread_id`` so a trigger that fires
-        repeatedly for one session continues that conversation instead of
-        starting a new one each time.
-
-        The usage goes back with the answer. A served run persists in the
-        ledger like any other and meters like any other, and this process is
-        the only one that can see what the run consumed - the tokens were spent
-        here, against whatever client this agent holds. The platform records
-        the number as self-attested, because that is what it is.
-        """
-        response = await self.ainvoke(work.messages(), thread_id=work.session_id)
-        return RunReport(output=response.response, usage=response.usage)
-
-    async def serve(
-        self,
-        *,
-        project_id: str | None = None,
-        agent_id: str | None = None,
-        version: int | None = None,
-        transport: ServingTransport = 'worker',
-        endpoint_url: str | None = None,
-        heartbeat_interval_seconds: float = HEARTBEAT_INTERVAL_SECONDS,
-        listener: ServingListener | None = None,
-        runner: WorkRunner | None = None,
-        claim_listener: ClaimListener | None = None,
-    ) -> None:
-        """Announce this agent to the platform and serve it until stopped.
-
-        We do not host agents: this process is the agent, so publishing a
-        version means announcing that it is running here and heartbeating until
-        it is not. The platform learns an identity and a fingerprint of the
-        runnable definition; the instructions, model settings and tool schemas
-        never leave.
-
-        On the worker transport - the default - this also claims the work the
-        agent's triggers produce, runs it here, and reports the result. Nothing
-        is pushed at this process; it asks. Returns after a clean stop, which is
-        also what Ctrl-C produces: the DELETE goes out on the way past, and a
-        fire taken but not finished is handed back rather than lost.
-        """
-        await self.serving(
-            project_id=project_id,
-            agent_id=agent_id,
-            version=version,
-            transport=transport,
-            endpoint_url=endpoint_url,
-            heartbeat_interval_seconds=heartbeat_interval_seconds,
-            listener=listener,
-            runner=runner,
-            claim_listener=claim_listener,
-        ).run()
 
     @property
     def _scope_id(self) -> str:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import subprocess
 import sys
 from contextlib import suppress
@@ -13,9 +14,10 @@ from importlib.util import find_spec, module_from_spec, spec_from_file_location
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, TextIO, cast
 
-from maivn import Agent, MaivnHTTPError, MaivnSDKError
+from maivn import Agent, MaivnHTTPError, MaivnSDKError, Swarm
 from maivn.__version__ import __version__
 from maivn._internal.cloudflared_install import install_cloudflared
+from maivn._internal.compat.logging import get_logger
 from maivn._internal.config import LOCAL_BASE_URL, PROJECT_ID_ENV_VAR, local_tool_base_url
 from maivn._internal.connection_setup_cli import run_connections
 from maivn._internal.dev_tunnel import (
@@ -137,7 +139,10 @@ def _print_serve_help(*, file: TextIO | None = None) -> None:
     stream = file or sys.stdout
     print('Usage: maivn serve <module|path.py>[:attribute] [options]', file=stream)
     print(file=stream)
-    print('Announce a locally running agent to the platform and keep it announced.', file=stream)
+    print(
+        'Announce a locally running agent or swarm to the platform and keep it announced.',
+        file=stream,
+    )
     print('The agent runs here, in this process. The platform learns its identity', file=stream)
     print('and a fingerprint of its definition, never the definition itself.', file=stream)
     print(file=stream)
@@ -319,14 +324,14 @@ def _split_agent_target(target: str) -> tuple[str, str]:
     return target, ''
 
 
-def _load_agent(target: str) -> Agent:
-    """Load ``module[:attribute]`` and return the agent to serve."""
+def _load_agent(target: str) -> Agent | Swarm:
+    """Load ``module[:attribute]`` and return the agent or swarm to serve."""
     reference, attribute = _split_agent_target(target)
     module = _load_agent_module(reference)
     members = {
         name: value
         for name, value in cast('dict[str, object]', vars(module)).items()
-        if isinstance(value, Agent)
+        if isinstance(value, Agent | Swarm)
     }
     if attribute:
         found = members.get(attribute)
@@ -335,13 +340,35 @@ def _load_agent(target: str) -> Agent:
             raise ValueError(message)
         return found
     if not members:
-        message = f'{reference} defines no maivn Agent to serve'
+        message = f'{reference} defines no maivn Agent or Swarm to serve'
         raise ValueError(message)
-    if len(members) > 1:
-        names = ', '.join(sorted(members))
+    choices = _serving_choices(reference, members)
+    if len(choices) > 1:
+        names = ', '.join(sorted(choices))
         message = f'{reference} defines several agents ({names}); pick one with {reference}:<name>'
         raise ValueError(message)
-    return next(iter(members.values()))
+    return next(iter(choices.values()))
+
+
+def _serving_choices(reference: str, members: dict[str, Agent | Swarm]) -> dict[str, Agent | Swarm]:
+    """Return what a bare module name could mean, given everything it defines."""
+    swarms = {name: value for name, value in members.items() if isinstance(value, Swarm)}
+    agents = {name: value for name, value in members.items() if isinstance(value, Agent)}
+    if not swarms:
+        return members
+    if len(agents) == 1:
+        # This file served its only agent before a Swarm could be served, and a
+        # deployed command must not start serving something else.
+        for name in sorted(swarms):
+            print(
+                f'{INFO_PREFIX} Serving the agent {next(iter(agents))}. '
+                f'To serve the swarm instead, use {reference}:{name}',
+                file=sys.stderr,
+            )
+        return dict(agents)
+    # A swarm brings its members with it, so they are not separate choices.
+    in_a_swarm = {id(agent) for swarm in swarms.values() for agent in swarm.agents}
+    return swarms | {name: value for name, value in agents.items() if id(value) not in in_a_swarm}
 
 
 def _load_agent_module(reference: str) -> ModuleType:
@@ -376,8 +403,9 @@ def _load_agent_module(reference: str) -> ModuleType:
     return module
 
 
-def _serve_agent(agent: Agent, request: ServeRequest) -> None:
+def _serve_agent(agent: Agent | Swarm, request: ServeRequest) -> None:
     """Run the serving loop, reporting liveness and translating failures."""
+    _show_sdk_warnings()
     try:
         asyncio.run(
             agent.serve(
@@ -403,6 +431,19 @@ def _serve_agent(agent: Agent, request: ServeRequest) -> None:
     except (MaivnSDKError, ValueError) as exc:
         print(f'{ERROR_PREFIX} {exc}', file=sys.stderr)
         sys.exit(EXIT_ERROR)
+
+
+def _show_sdk_warnings() -> None:
+    """Print the SDK's warnings here, unless the agent's own module set up logging."""
+    logger = get_logger()
+    if logging.getLogger().handlers or any(
+        not isinstance(handler, logging.NullHandler) for handler in logger.handlers
+    ):
+        return
+    handler = logging.StreamHandler()
+    handler.setLevel(logging.WARNING)
+    handler.setFormatter(logging.Formatter('[WARNING] %(message)s'))
+    logger.addHandler(handler)
 
 
 def _report_serving_event(event: ServingEvent) -> None:

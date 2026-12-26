@@ -78,7 +78,7 @@ def test_handler_with_keyword_parameters_receives_tool_name_and_arguments() -> N
     assert _run_approval(handler) == [True]
     assert seen == [
         (
-            'Approve this privileged tool invocation?',
+            'Approve this tool call?',
             'issue_refund',
             {'order_id': 'A-1', 'amount': 40},
         )
@@ -114,7 +114,7 @@ def test_prompt_only_handlers_keep_working(style: str) -> None:
 
     chosen = handler if style == 'positional' else appending
     assert _run_approval(chosen) == [True]
-    assert prompts == ['Approve this privileged tool invocation?']
+    assert prompts == ['Approve this tool call?']
 
 
 def _recording_refund(executed: list[int]) -> Callable[[str, int], None]:

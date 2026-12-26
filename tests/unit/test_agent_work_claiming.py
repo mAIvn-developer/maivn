@@ -1,3 +1,4 @@
+# pyright: reportPrivateUsage=false
 """Contracts for a serving process pulling, running and reporting its work.
 
 Announcing makes a process reachable; this is what actually reaches it. The
@@ -17,7 +18,8 @@ import asyncio
 import functools
 import json
 from http import HTTPStatus
-from typing import TYPE_CHECKING, Any
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, cast
 
 import httpx
 import pytest
@@ -31,6 +33,7 @@ from maivn._internal.claiming import (
     RunReport,
     WorkClaimer,
     WorkLoop,
+    _HeldClaim,
     usage_report,
 )
 
@@ -81,12 +84,14 @@ def _claim_envelope(fire_id: str = _FIRE_ID, token: int = 7) -> dict[str, Any]:
 class _PlatformStub:
     """One transport standing in for all three planes a serving process talks to."""
 
-    def __init__(
+    def __init__(  # noqa: PLR0913 - each argument is one queued platform answer
         self,
         *,
         claim_pages: Sequence[object] = (),
         report_statuses: Sequence[int] = (),
+        resends: Sequence[float] = (),
         final_text: str = 'triaged',
+        final_reason: str | None = None,
         final_usage: Mapping[str, object] | None = None,
     ) -> None:
         """Queue what the platform hands over and how it answers each report."""
@@ -96,7 +101,9 @@ class _PlatformStub:
         self.invokes: list[dict[str, Any]] = []
         self._claim_pages = list(claim_pages)
         self._report_statuses = list(report_statuses)
+        self._resends = list(resends)
         self._final_text = final_text
+        self._final_reason = final_reason
         self._final_usage = dict(final_usage or {})
         self._announced = 0
 
@@ -133,7 +140,11 @@ class _PlatformStub:
             )
         return httpx.Response(
             HTTPStatus.OK,
-            json={'fire_id': body.get('fire_id', ''), 'status': 'ok'},
+            json={
+                'fire_id': body.get('fire_id', ''),
+                'status': 'ok',
+                **({'resend_after_seconds': self._resends.pop(0)} if self._resends else {}),
+            },
         )
 
     def _invoke(self, request: httpx.Request) -> httpx.Response:
@@ -161,6 +172,7 @@ class _PlatformStub:
                     'usage': self._final_usage,
                     'stop_reason': 'end_turn',
                     'tool_calls': {'count': 0, 'names': []},
+                    **({'reason': self._final_reason} if self._final_reason else {}),
                 },
                 'ts': '2026-09-04T12:00:00Z',
             },
@@ -250,11 +262,39 @@ def test_a_claimed_fire_runs_against_the_developers_agent_and_is_reported() -> N
     assert len(stub.invokes) == 1
     sent = json.dumps(stub.invokes[0])
     assert 'Triage a broken build from CI' in sent
+    # The run carries the fire and this claim, so a second attempt has another name.
+    assert stub.invokes[0]['run_config']['invocation_id'] == f'inv-{_FIRE_ID}-7'
+    assert stub.invokes[0]['run_config']['thread_id'] == f'ses-{_FIRE_ID}'
     completed = stub.reports_of('completed')
     assert len(completed) == 1
     assert completed[0]['claim_token'] == _claim_envelope()['claim_token']
     assert completed[0]['output'] == 'triaged the build'
     assert stub.serving_methods[-1] == 'DELETE'
+
+
+@pytest.mark.parametrize(
+    ('final_reason', 'reported'),
+    [(None, ''), ('output_withheld', 'output_withheld'), ('anything_else', '')],
+)
+def test_a_withheld_output_is_reported_as_completed_with_its_reason(
+    final_reason: str | None, reported: str
+) -> None:
+    """The run's own final event decides, and a refused answer stays in this process."""
+    stub = _PlatformStub(
+        claim_pages=[[_claim_envelope()]], final_text='held back', final_reason=final_reason
+    )
+    agent = _agent(stub)
+    done = asyncio.Event()
+
+    def watch(_fire_id: str, event: ClaimEvent, _detail: str | None) -> None:
+        if event == 'completed':
+            done.set()
+
+    asyncio.run(_serve_until(agent, stub, done, claim_listener=watch))
+
+    (completed,) = stub.reports_of('completed')
+    assert completed['output'] == ('' if reported else 'held back')
+    assert completed.get('reason', '') == reported
 
 
 def test_the_heartbeat_keeps_running_while_the_agent_is_working() -> None:
@@ -384,7 +424,8 @@ def test_an_agent_that_raises_is_a_failed_run_not_a_dead_loop() -> None:
 
     failed = stub.reports_of('failed')
     assert len(failed) == 1
-    assert 'the tool exploded' in failed[0]['reason']
+    # The message can quote what the agent was working on, so only its type goes.
+    assert failed[0]['reason'] == 'error_type:RuntimeError'
     assert seen == ['fire-1', 'fire-2']
 
 
@@ -413,6 +454,174 @@ def test_a_lost_claim_is_not_reported_again_and_does_not_stop_the_loop() -> None
     # One report per fire: a lost claim is not retried into somebody else's run.
     assert len(stub.reports_of('completed')) == _TWO_FIRES
     assert stub.serving_methods[-1] == 'DELETE'
+
+
+def _serve_one(
+    stub: _PlatformStub,
+    *,
+    until: str = 'redeliver',
+    count: int = 1,
+    answer: str = 'triaged for Ada',
+) -> list[tuple[str, str | None]]:
+    """Serve one fire until the platform has seen `count` reports of one kind."""
+    seen: list[tuple[str, str | None]] = []
+
+    async def drive() -> None:
+        async def runner(_work: ClaimedWork) -> str:
+            return answer
+
+        def watch(_fire_id: str, event: ClaimEvent, detail: str | None) -> None:
+            if event != 'idle':
+                seen.append((event, detail))
+
+        ready = asyncio.Event()
+        serving = asyncio.ensure_future(
+            _serve_until(_agent(stub), stub, ready, runner=runner, claim_listener=watch)
+        )
+        for _ in range(400):
+            if len(stub.reports_of(until)) >= count:
+                break
+            await asyncio.sleep(_SHORT_PAUSE_SECONDS)
+        await asyncio.sleep(_SHORT_PAUSE_SECONDS * 5)
+        ready.set()
+        await serving
+
+    asyncio.run(drive())
+    return seen
+
+
+def test_the_answer_is_sent_again_for_as_long_as_the_platform_asks() -> None:
+    """The platform keeps no copy of the text, so only this process can repeat it."""
+    stub = _PlatformStub(claim_pages=[[_claim_envelope()]], resends=[0.01, 0.01])
+    _ = _serve_one(stub, count=2)
+
+    assert len(stub.reports_of('completed')) == 1
+    again = stub.reports_of('redeliver')
+    assert [report['output'] for report in again] == ['triaged for Ada'] * 2
+    assert again[0]['claim_token'] == stub.reports_of('completed')[0]['claim_token']
+
+
+def test_an_answer_is_offered_again_when_the_reply_to_its_report_was_lost(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The run settled, the reply did not arrive: the retry finds the claim gone."""
+    monkeypatch.setattr('maivn._internal.claiming._INITIAL_RETRY_BACKOFF_SECONDS', 0.01)
+    stub = _PlatformStub(
+        claim_pages=[[_claim_envelope()]],
+        report_statuses=[int(HTTPStatus.SERVICE_UNAVAILABLE), int(HTTPStatus.CONFLICT)],
+    )
+    _ = _serve_one(stub)
+    assert [report['output'] for report in stub.reports_of('redeliver')] == ['triaged for Ada']
+
+
+def test_an_older_platform_that_refuses_the_resend_ends_it_visibly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A platform that does not know the status refuses it once, and that is the end."""
+    monkeypatch.setattr('maivn._internal.claiming._INITIAL_RETRY_BACKOFF_SECONDS', 0.01)
+    stub = _PlatformStub(
+        claim_pages=[[_claim_envelope()]],
+        report_statuses=[
+            int(HTTPStatus.SERVICE_UNAVAILABLE),
+            int(HTTPStatus.CONFLICT),
+            int(HTTPStatus.BAD_REQUEST),
+        ],
+    )
+    seen = _serve_one(stub)
+    assert len(stub.reports_of('redeliver')) == 1
+    assert ('unreachable', 'the answer could not be delivered') in seen
+
+
+def test_a_resend_uses_the_identity_the_process_has_now(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Announced again while an answer waits: the old id is refused, the new one sends it."""
+    monkeypatch.setattr('maivn._internal.claiming._REANNOUNCE_WAIT_SECONDS', 0.01)
+
+    class _Claimer:
+        def __init__(self, status: HTTPStatus | None) -> None:
+            self.sent: list[str] = []
+            self.asked = asyncio.Event()
+            self._status = status
+
+        async def report(self, _work: object, status: str, *, output: str) -> None:
+            self.sent.append(f'{status}:{output}')
+            self.asked.set()
+            if self._status is not None:
+                raise MaivnHTTPError(
+                    status_code=int(self._status), reason='refused', code='serving_process_stale'
+                )
+
+    old, new = _Claimer(HTTPStatus.FORBIDDEN), _Claimer(None)
+
+    async def case() -> None:
+        loop = WorkLoop(cast('Any', old), cast('Any', None))
+        held = _HeldClaim(cast('Any', SimpleNamespace(fire_id='fire-1')), cast('Any', old))
+        resend = asyncio.ensure_future(
+            loop._resend(held, 'for Ada', 0.0)  # noqa: SLF001 - the resend alone is under test
+        )
+        _ = await old.asked.wait()
+        loop.rebind(cast('Any', new))
+        await resend
+
+    asyncio.run(case())
+    assert old.sent == new.sent == ['redeliver:for Ada']
+
+
+def test_a_forgotten_process_keeps_an_answer_until_it_is_known_again() -> None:
+    """The next heartbeat announces it again; stopping before that would lose the answer."""
+    refusal = MaivnHTTPError(
+        status_code=int(HTTPStatus.FORBIDDEN),
+        reason='refused',
+        code='serving_process_not_claimable',
+    )
+
+    class _Forgotten:
+        async def claim(self) -> object:
+            raise refusal
+
+    async def case() -> None:
+        loop = WorkLoop(cast('Any', _Forgotten()), cast('Any', None), idle_poll_seconds=0.0)
+        waiting = asyncio.ensure_future(asyncio.sleep(30))
+        loop._resends.add(waiting)  # noqa: SLF001 - stands for an answer that still waits
+        assert await loop._one_pass() == 0.0  # noqa: SLF001 - one poll alone is under test
+        loop._resends.clear()  # noqa: SLF001 - and now nothing waits
+        waiting.cancel()
+        with pytest.raises(MaivnHTTPError):
+            await loop._one_pass()  # noqa: SLF001 - one poll alone is under test
+
+    asyncio.run(case())
+
+
+def test_waits_between_failures_do_not_make_a_resend_endless(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The platform may ask to wait and fail in turn; the tries still run out."""
+    monkeypatch.setattr('maivn._internal.claiming._MAX_RETRY_BACKOFF_SECONDS', 0.0)
+    sent: list[str] = []
+
+    class _Flapping:
+        async def report(self, _work: object, status: str, *, output: str) -> float:
+            sent.append(output)
+            if len(sent) % 2:
+                raise MaivnHTTPError(status_code=503, reason=status)
+            return 0.0
+
+    async def case() -> None:
+        claimer = cast('Any', _Flapping())
+        loop = WorkLoop(claimer, cast('Any', None))
+        held = _HeldClaim(cast('Any', SimpleNamespace(fire_id='fire-1')), claimer)
+        async with asyncio.timeout(5):
+            await loop._resend(held, 'for Ada', 0.0)  # noqa: SLF001 - the resend alone
+
+    asyncio.run(case())
+    assert len(sent) == 9  # noqa: PLR2004 - five failures with four waits in between
+
+
+def test_stopping_with_an_answer_still_waiting_says_so() -> None:
+    """Nothing is written to disk to survive the stop; the listener is told instead."""
+    stub = _PlatformStub(claim_pages=[[_claim_envelope()]], resends=[60.0])
+    seen = _serve_one(stub, until='completed')
+    assert not stub.reports_of('redeliver')
+    assert ('unreachable', 'the answer could not be delivered') in seen
 
 
 def test_a_long_run_keeps_its_lease_alive() -> None:
@@ -451,7 +660,7 @@ def test_a_long_run_keeps_its_lease_alive() -> None:
             session_id='ses-1',
             root_event_id='evt-1',
         )
-        task = asyncio.ensure_future(loop._perform(work))  # pyright: ignore[reportPrivateUsage]  # noqa: SLF001 - the keepalive is
+        task = asyncio.ensure_future(loop._perform(work))  # noqa: SLF001 - the keepalive is
         # deliberately private; this test is the one place its behaviour is pinned.
         await started.wait()
         loop.rebind(WorkClaimer(client, process_id='prc-2'))

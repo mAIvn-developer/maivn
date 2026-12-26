@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.6.0] - 2026-12-25
+
+**Read this before you upgrade: `approval_policy='ask'` now stops tools that ran without asking before.** Up to 3.5.0, `'ask'` and `'deny'` had no effect on an ordinary tool. Now a run pauses at every tool with `'ask'` until a person answers, and a tool with `'deny'` is refused.
+
+- Look for tools that set `approval_policy`. Remove it, or set `'allow'`, where a tool should run without asking.
+- Give every tool with `'ask'` an `approval_handler`. Without one, its calls are refused. In Studio you approve in the conversation, and no handler is needed.
+- Worker and webhook tools with `'ask'` are now refused, because nobody can approve them yet.
+- Tools that list `delete`, `import`, `admin` or `impersonate` as plain names, such as `permissions=['delete']`, now need an approval too.
+- When a person says no, a trigger's answer is no longer sent.
+
+The platform applies the approval rules to older SDK versions as well, so check your tools even if you do not upgrade.
+
+### Added
+
+- `InvokeResponse.output_withheld` says that a run's answer is held back from the trigger's output because a person did not approve a step. `InvokeResponse.refused_tools` names the tools, up to 20, and how each was refused: the person said no, nobody answered in time, or the tool raised `RunRefusedError`. A process that serves an agent also logs a warning that names the tools and links to how to send a message after a No.
+- `RunRefusedError`: a tool raises it when the person it asked said no. The call fails with the code `tool_refused_by_person`. The run completes, and its answer is not delivered unless a later call to that tool succeeds or, when the refused tool is not a final tool, a later call to the agent's final tool does. A final tool the run is forced to call, or that the platform runs by itself, does not count. A model that calls the tool gets the code, not the reason.
+- `Swarm.serve()` and `Swarm.serving()`, with the same arguments as on `Agent`, so triggers can start a swarm that runs in your process. `maivn serve` accepts a swarm too.
+
+### Changed
+
+- Needs `maivn-contracts` 0.1.12, which holds the rule for which tools need an approval.
+- When a trigger's run fails in a process you serve, the platform is told the type of the error, not its message. The message stays in your process, where the listener and your own logs still show it.
+- A process you serve sends a run's answer again when the platform asks for it. If the process stops first, the delivery shows as failed.
+- A tool with `approval_policy='ask'` that a person does not approve follows the same rule. **This changes existing triggers**: an agent that explains a refusal in its answer no longer sends that explanation to the trigger's output. To keep sending one, give an agent you run or serve yourself a final tool that writes it, without `force_final_tool`.
+- `approval_policy='ask'` and `approval_policy='deny'` now apply to every tool. **This changes existing agents**: before, an ordinary tool with either value ran without asking. Now `'ask'` waits for a person and `'deny'` refuses the call. Tools without a policy, or with `'allow'`, work as before. Worker and webhook tools cannot be approved yet: with `'ask'` they are refused without asking anyone, and privileged ones are still refused whatever their policy is, also with `'allow'`.
+- `permissions` accepts a list, tuple or set of names, such as `['delete']`, and a `PermissionFlag`. **This changes existing agents**: before, those forms were ignored. A tool that declares `delete`, `import`, `admin` or `impersonate` this way now needs an approval. Permissions named in more than one place, such as `metadata` and `permissions`, all count. An unknown name or another type raises an error when you register the tool.
+- A tool with `approval_policy='ask'` and no `approval_handler` is refused at once instead of waiting for an answer that cannot come. The SDK logs a warning that names the tool when you register it and when a call is refused.
+- The approval prompt is now `Approve this tool call?`, and the message of a refused call is `This tool needs an approval it does not have, so it did not run.` The code `tool_authorization_required` is unchanged.
+- These approval rules also hold for runs from an older version of the SDK, and an answer held back after a No is not sent from an older process either. An older version does not have `RunRefusedError` or the warnings. With `'ask'` and no `approval_handler`, its run waits up to 30 minutes for an answer before the call is refused.
+
+### Fixed
+
+- Approving a tool call in Studio lets the tool run. Before, the call was refused after a Yes.
+- `permissions`, `destructive` and `metadata` (with `approval_policy`) that you set with `@maivn.toolify` on a plain function now apply when you give that function to an agent or a swarm. Before, only a toolset read them. A policy you pass at registration still wins; a function marked `destructive` stays destructive, and its permissions count together with those you pass.
+- With `verbose=True`, a tool's own `approval_handler` decides. Before, the terminal asked instead.
+
 ## [3.5.0] - 2026-12-21
 
 ### Added

@@ -165,6 +165,7 @@ from maivn._internal.errors import (
     MaivnHTTPError,
     MaivnSDKError,
     ResourceRegistrationError,
+    RunRefusedError,
     ToolBlockedError,
 )
 from maivn._internal.memory import (
@@ -186,6 +187,7 @@ from maivn._internal.models import (
     InvokeResponse,
     ProviderModelUsage,
     ProviderUsage,
+    RefusedTool,
     RunOptions,
     StreamEvent,
     ThreadAccepted,
@@ -286,6 +288,7 @@ __all__ = [  # noqa: RUF022 - preserve the established public export grouping.
     'PrivateArtifactTimeoutError',
     'ProviderModelUsage',
     'ProviderUsage',
+    'RefusedTool',
     'MemoryInsightCreate',
     'MemoryInsightUpdate',
     'MemoryScope',
@@ -320,6 +323,7 @@ __all__ = [  # noqa: RUF022 - preserve the established public export grouping.
     'ThreadAccepted',
     'ThreadCheckpoint',
     'ThreadState',
+    'RunRefusedError',
     'ToolBlockedError',
     'TransientVaultClientProof',
     'Trigger',

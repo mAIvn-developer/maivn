@@ -1,3 +1,4 @@
+# pyright: reportPrivateUsage=false
 """Contracts for announcing a locally running agent and staying announced.
 
 Owner ruling 2026-09-04: we do not host agents. Publishing a version is a
@@ -24,7 +25,7 @@ from maivn_contracts.agents.fingerprint import definition_digest
 from pydantic import AnyUrl
 
 from maivn import Agent, Client, ClientConfig, ConfigurationError, MaivnHTTPError
-from maivn._internal import serving
+from maivn._internal import claiming, serving
 from maivn._internal.claiming import CLAIMS_PATH
 from maivn._internal.serving import (
     HEARTBEAT_INTERVAL_SECONDS,
@@ -565,3 +566,9 @@ def test_a_stub_client_swallows_its_own_announcement() -> None:
     # The stub answered, not the platform - and the two are indistinguishable
     # from here, which is the whole problem.
     assert refused.value.status_code == int(HTTPStatus.NOT_FOUND)
+
+
+def test_a_waiting_answer_outlasts_the_process_being_announced_again() -> None:
+    """One heartbeat finds out that the platform forgot the process; the next may be late."""
+    waited = (claiming._MAX_REPORT_ATTEMPTS - 1) * claiming._REANNOUNCE_WAIT_SECONDS  # noqa: SLF001
+    assert waited >= 2 * HEARTBEAT_INTERVAL_SECONDS

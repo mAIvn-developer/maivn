@@ -14,6 +14,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    PrivateAttr,
     StrictBool,
     StrictInt,
     StrictStr,
@@ -26,6 +27,8 @@ from maivn._internal.removed_settings import REMOVED_RUN_OPTIONS, refuse_removed
 from maivn._internal.token_usage import TokenUsageByCategory, model_token_usage
 
 JsonObject: TypeAlias = dict[str, Any]
+# The final event's reason for a completed run whose answer is not to be delivered.
+OUTPUT_WITHHELD_REASON = 'output_withheld'
 ModelDirective: TypeAlias = Literal['auto', 'fast', 'balanced', 'max', 'ultra', 'force']
 # Mirrors maivn_contracts.runtime.RoutingPreference. Declared here, like
 # ModelDirective above it, so the SDK's public vocabulary does not depend on
@@ -224,6 +227,25 @@ class ProviderUsage(BaseModel):
     as_of: datetime | None = None
 
 
+class RefusedTool(BaseModel):
+    """A tool a person did not approve, on a run whose answer is not delivered."""
+
+    model_config = ConfigDict(extra='ignore', frozen=True)
+
+    tool: StrictStr = Field(..., min_length=1)
+    members: tuple[StrictStr, ...] = Field(
+        default=(), description='The team member the tool belongs to, outermost first.'
+    )
+    kind: StrictStr = Field(
+        default='',
+        description=(
+            '`declined` when the person said no, `no_answer` when nobody answered in time, '
+            '`reported` when the tool itself said so, as `RunRefusedError` does. Read any '
+            'other value as not approved.'
+        ),
+    )
+
+
 class InvokeResponse(BaseModel):
     """Typed SDK invoke result."""
 
@@ -261,6 +283,26 @@ class InvokeResponse(BaseModel):
         default=(),
         description='Frozen returnable artifacts selected by the completed invocation.',
     )
+
+    _output_withheld: bool = PrivateAttr(default=False)
+    _refused_tools: tuple[RefusedTool, ...] = PrivateAttr(default=())
+
+    @property
+    def output_withheld(self) -> bool:
+        """Return whether the answer is held back from a trigger's output.
+
+        True when a person did not approve a step and nothing the agent did afterwards
+        answers that. The run still completed, and `response` still holds its text.
+        """
+        return self._output_withheld
+
+    @property
+    def refused_tools(self) -> tuple[RefusedTool, ...]:
+        """Return the tools whose refusal holds the answer back.
+
+        Empty when nothing is held back, or when the platform did not name them.
+        """
+        return self._refused_tools
 
     @property
     def responses(self) -> list[str]:

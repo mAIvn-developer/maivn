@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import tomllib
 from pathlib import Path
 
 from maivn import Agent, RunOptions, Swarm
@@ -135,3 +136,12 @@ def test_exact_caller_model_override_is_serialized_without_sdk_resolution() -> N
     """Compatibility overrides remain opaque SDK wire values."""
     payload = optional_run_options(RunOptions(model='synthetic-model-id'))
     assert payload['model'] == 'synthetic-model-id'
+
+
+def test_the_contracts_minimum_includes_the_approval_rule() -> None:
+    """maivn-contracts decides which tools need an approval; before 0.1.12 only privileged ones."""
+    manifest = Path(__file__).resolve().parents[2] / 'pyproject.toml'
+    dependencies = tomllib.loads(manifest.read_text(encoding='utf-8'))['project']['dependencies']
+    [contracts] = [item for item in dependencies if item.startswith('maivn-contracts')]
+    minimum = contracts.split('>=')[1].split(',')[0]
+    assert tuple(int(part) for part in minimum.split('.')) >= (0, 1, 12)

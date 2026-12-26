@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from contextlib import suppress
 from typing import TYPE_CHECKING, cast
 
 from maivn_contracts.messages import Message
+from pydantic import ValidationError
 
 from maivn._internal.api.async_stream import close_async_iterator
 from maivn._internal.error_diagnostics import (
@@ -15,7 +17,13 @@ from maivn._internal.error_diagnostics import (
 )
 from maivn._internal.errors import DurableBoundaryRefusedError, MaivnSDKError
 from maivn._internal.event_message import message_from_event
-from maivn._internal.models import InvokeResponse, JsonObject, StreamEvent
+from maivn._internal.models import (
+    OUTPUT_WITHHELD_REASON,
+    InvokeResponse,
+    JsonObject,
+    RefusedTool,
+    StreamEvent,
+)
 from maivn._internal.private_placeholders import project_private_restorations
 
 if TYPE_CHECKING:
@@ -87,7 +95,7 @@ def _project_response(
         mapping_value(payload.get('run_config')) or mapping_value(data.get('run_config')) or {}
     )
 
-    return InvokeResponse(
+    response = InvokeResponse(
         final_message=final_message,
         organization_id=_first_string(payload.get('organization_id')),
         project_id=_first_string(payload.get('project_id')),
@@ -123,6 +131,19 @@ def _project_response(
         assistant_id=_first_string(payload.get('assistant_id'), data.get('assistant_id')),
         artifacts=tuple(final_message.artifact_refs or ()),
     )
+    if payload.get('reason') == OUTPUT_WITHHELD_REASON:
+        response._output_withheld = True  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        response._refused_tools = _refused_tools(payload.get('refused_tools'))  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    return response
+
+
+def _refused_tools(value: object) -> tuple[RefusedTool, ...]:
+    """Read the named refusals, leaving out an entry this version cannot read."""
+    refused: list[RefusedTool] = []
+    for entry in _object_list(value):
+        with suppress(ValidationError):
+            refused.append(RefusedTool.model_validate(entry))
+    return tuple(refused)
 
 
 def is_root_terminal(event: StreamEvent) -> bool:

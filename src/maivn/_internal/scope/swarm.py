@@ -232,6 +232,9 @@ class Swarm:
     compile_tools = shared.compile_tools
     resolve_system_tools_config = shared.resolve_system_tools_config
     attach_skill = shared.attach_skill
+    serving = shared.serving
+    serve = shared.serve
+    _claimed_work_runner = shared.claimed_work_runner
 
     @refuse_removed_keywords('Swarm.invoke()', REMOVED_CALL_SETTINGS)
     def invoke(
@@ -734,7 +737,7 @@ class Swarm:
 
     @property
     def _scope_id(self) -> str:
-        """The identity runs, bound resources and skills share."""
+        """The identity runs, bound resources, skills and serving share."""
         return self.agent_id if self.agent_id is not None else self.name
 
     def _execution_defaults(self) -> ScopeDefaults:

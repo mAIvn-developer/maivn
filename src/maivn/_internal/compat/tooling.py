@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from inspect import getattr_static, getdoc
 from typing import (
     Literal,
@@ -52,8 +53,15 @@ from maivn._internal.compat.decorators import (
     depends_on_reevaluate,
     depends_on_tool,
 )
-from maivn._internal.compat.permissions import DESTRUCTIVE_FLAG_NAMES
+from maivn._internal.compat.permissions import (
+    DESTRUCTIVE_FLAG_NAMES,
+    declared_permission_names,
+    merged_permission_names,
+)
 from maivn._internal.models import JsonObject, ToolMetadata
+from maivn._internal.tool_authority import nobody_can_approve
+
+logger = logging.getLogger('maivn.tools')
 
 _SNAKE_CASE_ACRONYM = re.compile(r'([A-Z]{2,})([A-Z][a-z])')
 _SNAKE_CASE_WORD_BOUNDARY = re.compile(r'([a-z0-9])([A-Z])')
@@ -442,19 +450,47 @@ def assign_tool_id(tool: object, tool_id: str) -> None:
         setattr(tool, 'tool_id', tool_id)  # noqa: B010 - v1 tool handles carry tool_id.
 
 
+def _with_recorded_safety(
+    tool: ToolTarget, options: ToolRegistrationOptions
+) -> ToolRegistrationOptions:
+    """Add the safety settings ``@maivn.toolify`` recorded; permissions from both count.
+
+    Its other options apply to toolset methods only, but a limit an author wrote on a
+    function holds however the function is registered.
+    """
+    recorded = getattr(tool, TOOLIFY_ATTR, None)
+    if not isinstance(recorded, MethodToolifyOptions):
+        return options
+    return replace(
+        options,
+        permissions=merged_permission_names(recorded.permissions, options.permissions),
+        destructive=options.destructive or recorded.destructive,
+        metadata={**recorded.metadata, **(options.metadata or {})},
+    )
+
+
 def tool_metadata_for_callable(
     tool: ToolTarget,
     options: ToolRegistrationOptions,
 ) -> ToolMetadata:
     """Build a ToolMetadata handle from v1 registration options."""
+    options = _with_recorded_safety(tool, options)
     name = options.name or _callable_name(tool)
+    metadata = _metadata_for_registration(options)
+    if nobody_can_approve(metadata):
+        logger.warning(
+            "Tool '%s' has approval_policy='ask' but no approval_handler. Its calls are "
+            'refused, except in Studio, which asks there. Add an approval_handler to ask a '
+            'person.',
+            name,
+        )
     return ToolMetadata(
         name=name,
         description=options.description or getdoc(tool) or f'Execute {name}.',
         always_execute=options.always_execute,
         final_tool=options.final_tool,
         input_schema=_input_schema_for(tool),
-        metadata=_metadata_for_registration(options),
+        metadata=metadata,
         tags=_tags_for_registration(options),
         target=tool,
         before_execute=options.before_execute,
@@ -640,9 +676,7 @@ def _metadata_for(
         **toolset_options.metadata,
         **method_options.metadata,
     }
-    permission_names = _permission_name_list(method_options.permissions)
-    if permission_names:
-        metadata['permissions'] = permission_names
+    _add_permissions(metadata, method_options.permissions)
     if method_options.destructive:
         metadata['destructive'] = True
     return metadata
@@ -662,28 +696,19 @@ def _filter_tags(
     return frozenset(tags)
 
 
+def _add_permissions(metadata: JsonObject, permissions: object | None) -> None:
+    """Add declared permissions to those the metadata already names; neither removes the other."""
+    if declared_permission_names(permissions):
+        metadata['permissions'] = merged_permission_names(metadata.get('permissions'), permissions)
+
+
 def _permission_names(permissions: object | None) -> frozenset[str]:
-    return frozenset(_permission_name_list(permissions))
-
-
-def _permission_name_list(permissions: object | None) -> list[str]:
-    if permissions is None:
-        return []
-    to_list = getattr(permissions, 'to_list', None)
-    if callable(to_list):
-        values = cast('Callable[[], object]', to_list)()
-        if isinstance(values, list):
-            return [str(value).lower() for value in cast('list[object]', values)]
-    if isinstance(permissions, str):
-        return [permissions.lower()]
-    return []
+    return frozenset(declared_permission_names(permissions))
 
 
 def _metadata_for_registration(options: ToolRegistrationOptions) -> JsonObject:
     metadata = dict(options.metadata or {})
-    permission_names = _permission_name_list(options.permissions)
-    if permission_names:
-        metadata['permissions'] = permission_names
+    _add_permissions(metadata, options.permissions)
     if options.destructive:
         metadata['destructive'] = True
     return metadata
@@ -714,7 +739,7 @@ def _tags_for_registration(options: ToolRegistrationOptions) -> tuple[str, ...]:
     tags: list[str] = []
     if options.tags is not None:
         tags.extend(str(tag) for tag in options.tags)
-    tags.extend(_permission_name_list(options.permissions))
+    tags.extend(declared_permission_names(options.permissions))
     if options.destructive or _permission_names(options.permissions) & DESTRUCTIVE_FLAG_NAMES:
         tags.append('destructive')
     return tuple(dict.fromkeys(tag for tag in tags if tag))

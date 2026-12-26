@@ -36,6 +36,24 @@ triage = Agent(name='triage', api_key='test-key')
 billing = Agent(name='billing', api_key='test-key')
 """
 
+_TEAM = """
+from maivn import Agent, Swarm
+
+researcher = Agent(name='researcher', api_key='test-key')
+writer = Agent(name='writer', api_key='test-key')
+team = Swarm(name='brief-team', agents=[researcher, writer])
+"""
+
+_TEAM_AND_ANOTHER_AGENT = f"""{_TEAM}
+billing = Agent(name='billing', api_key='test-key')
+"""
+
+_ONE_AGENT_IN_A_TEAM = f"""{_SINGLE_AGENT}
+from maivn import Swarm
+
+team = Swarm(name='solo-team', agents=[triage])
+"""
+
 _NO_AGENT = """
 VALUE = 1
 """
@@ -160,6 +178,38 @@ def test_serve_refuses_to_guess_between_several_agents(
 
     with pytest.raises(ValueError, match='several agents'):
         _ = cli._load_agent(str(path))  # noqa: SLF001 # pyright: ignore[reportPrivateUsage] - unit under test
+
+
+@pytest.mark.parametrize('attribute', ['', ':team'])
+def test_serve_loads_a_swarm(agent_module: Callable[[str, str], Path], attribute: str) -> None:
+    """A Swarm is served as one unit, so its members are not rival choices."""
+    path = agent_module('serve_team', _TEAM)
+
+    loaded = cli._load_agent(f'{path}{attribute}')  # noqa: SLF001 # pyright: ignore[reportPrivateUsage] - unit under test
+
+    assert loaded.name == 'brief-team'
+
+
+def test_serve_refuses_to_guess_between_a_swarm_and_another_agent(
+    agent_module: Callable[[str, str], Path],
+) -> None:
+    """Only what could really be meant is offered: the Swarm and the agent outside it."""
+    path = agent_module('serve_team_and_agent', _TEAM_AND_ANOTHER_AGENT)
+
+    with pytest.raises(ValueError, match=r'several agents \(billing, team\)'):
+        _ = cli._load_agent(str(path))  # noqa: SLF001 # pyright: ignore[reportPrivateUsage] - unit under test
+
+
+def test_serve_keeps_serving_a_files_only_agent_and_names_its_swarm(
+    agent_module: Callable[[str, str], Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A command that already serves this agent keeps doing so, and says how to serve the Swarm."""
+    path = agent_module('serve_one_agent_team', _ONE_AGENT_IN_A_TEAM)
+
+    loaded = cli._load_agent(str(path))  # noqa: SLF001 # pyright: ignore[reportPrivateUsage] - unit under test
+
+    assert loaded.name == 'triage'
+    assert f'{path}:team' in capsys.readouterr().err
 
 
 def test_serve_says_so_when_a_module_defines_no_agent(

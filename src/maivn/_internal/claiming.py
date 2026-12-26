@@ -39,6 +39,7 @@ from maivn_contracts.scenarios.templates import (
 
 from maivn._internal.compat.logging import get_logger
 from maivn._internal.errors import MaivnHTTPError, MaivnSDKError
+from maivn._internal.models import OUTPUT_WITHHELD_REASON
 from maivn._internal.retry_policy import is_terminal as _is_terminal
 from maivn._internal.retry_policy import is_transient as _is_transient
 from maivn._internal.tracing import sdk_operation
@@ -58,11 +59,12 @@ IDLE_POLL_SECONDS: Final = 2.0
 # missed extensions before anything is at risk.
 KEEPALIVE_INTERVAL_SECONDS: Final = 40.0
 
-ReportStatus: TypeAlias = Literal['working', 'completed', 'failed', 'abandoned']
+ReportStatus: TypeAlias = Literal['working', 'completed', 'failed', 'abandoned', 'redeliver']
 
 # The claim went to somebody else, or ran out. Not an error to retry: there is
 # nothing left to report on.
 _CLAIM_LOST = HTTPStatus.CONFLICT
+_FORGOTTEN_PROCESS: Final = frozenset({'serving_process_not_claimable', 'serving_process_stale'})
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,6 +127,8 @@ class RunReport:
 
     output: str = ''
     usage: Mapping[str, object] | None = None
+    # The run completed, but its answer is not to be delivered.
+    output_withheld: bool = False
 
 
 RunnerResult: TypeAlias = 'str | RunReport | None'
@@ -227,8 +231,13 @@ class WorkClaimer:
         output: str = '',
         reason: str = '',
         usage: Mapping[str, object] | None = None,
-    ) -> None:
-        """Tell the platform what happened to one claim this process holds."""
+    ) -> float | None:
+        """Tell the platform what happened to one claim this process holds.
+
+        Returns how long to wait before sending the answer again, when the
+        platform asks for that. It does not keep the text it is given, so an
+        answer it could not deliver has to come from here a second time.
+        """
         body: JsonObject = {
             'process_id': self._process_id,
             'claim_token': work.claim_token,
@@ -247,7 +256,7 @@ class WorkClaimer:
                 'claim.report',
                 attributes={'maivn.claim.id': work.fire_id},
             ):
-                _ = await self._client.event_http().post(
+                response = await self._client.event_http().post(
                     f'{CLAIMS_PATH}/{work.fire_id}',
                     body,
                 )
@@ -256,6 +265,10 @@ class WorkClaimer:
                 message = f'claim on {work.fire_id} expired or was reclaimed'
                 raise ClaimLostError(message) from exc
             raise
+        resend = response.get('resend_after_seconds')
+        if isinstance(resend, bool) or not isinstance(resend, (int, float)) or resend <= 0:
+            return None
+        return float(resend)
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,6 +303,7 @@ class WorkLoop:
         self._keepalive = keepalive_interval_seconds
         self._listener = listener
         self._held: _HeldClaim | None = None
+        self._resends: set[asyncio.Task[None]] = set()
 
     @property
     def held(self) -> ClaimedWork | None:
@@ -308,6 +322,8 @@ class WorkLoop:
                 await asyncio.sleep(wait)
         finally:
             await self._release_held()
+            for resend in tuple(self._resends):
+                await _stop(resend)
 
     async def _one_pass(self) -> float:
         """Claim once and run whatever came back. Returns how long to wait."""
@@ -315,7 +331,11 @@ class WorkLoop:
         try:
             claims, wait = await claimer.claim()
         except MaivnHTTPError as exc:
-            if _is_terminal(exc):
+            # A platform that forgot this process knows it again after the next
+            # heartbeat. An answer still waiting to be sent gets that long; the
+            # tries for it are limited, so this ends too.
+            forgotten = exc.code in _FORGOTTEN_PROCESS and bool(self._resends)
+            if _is_terminal(exc) and not forgotten:
                 raise
             self._emit('', 'unreachable', _detail(exc))
             return self._idle
@@ -340,12 +360,17 @@ class WorkLoop:
         answer = ''
         reason = ''
         usage: dict[str, object] | None = None
+        detail: str | None = None
         settled: ClaimEvent = 'completed'
         try:
             result = await self._runner(work)
             if isinstance(result, RunReport):
-                answer = result.output
                 usage = usage_report(result.usage)
+                if result.output_withheld:
+                    # Nobody is to receive it, so it does not leave this process.
+                    reason = OUTPUT_WITHHELD_REASON
+                else:
+                    answer = result.output
             else:
                 answer = result or ''
         except asyncio.CancelledError:
@@ -355,13 +380,16 @@ class WorkLoop:
             raise
         except Exception as exc:  # noqa: BLE001 - a developer's agent may raise anything, and a
             # raised exception is a failed run, not a failed loop.
-            settled, reason = 'failed', _detail(exc)
+            # The platform is told the type of the error only: its message can
+            # quote anything the agent was working on, and stays here.
+            settled, reason = 'failed', _ERROR_TYPE_PREFIX + type(exc).__name__
+            detail = _detail(exc)
         finally:
             await _stop(keepalive)
         self._held = None
         status: ReportStatus = 'failed' if settled == 'failed' else 'completed'
         await self._report(held, status, output=answer, reason=reason, usage=usage)
-        self._emit(work.fire_id, settled, reason or None)
+        self._emit(work.fire_id, settled, detail or reason or None)
 
     async def _keep_alive(self, held: _HeldClaim) -> None:
         """Say 'still working' until the run finishes or the claim is gone."""
@@ -409,7 +437,7 @@ class WorkLoop:
         delay = _INITIAL_RETRY_BACKOFF_SECONDS
         for attempt in range(1, _MAX_REPORT_ATTEMPTS + 1):
             try:
-                await held.claimer.report(
+                resend = await held.claimer.report(
                     work,
                     status,
                     output=output,
@@ -419,6 +447,12 @@ class WorkLoop:
             # PERF203: catching inside the loop is what a retry IS; the cost of
             # a handler frame is irrelevant next to the network call it guards.
             except ClaimLostError as exc:
+                if attempt > 1 and status == 'completed' and output:
+                    # An earlier try may have settled the run and lost only its
+                    # answer to us. Then the claim is gone because it is done,
+                    # and the text may still be waited for.
+                    self._resend_later(held, output, 0.0)
+                    return
                 self._emit(work.fire_id, 'released', _detail(exc))
                 return
             except (MaivnHTTPError, httpx.HTTPError) as exc:
@@ -428,7 +462,48 @@ class WorkLoop:
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, _MAX_RETRY_BACKOFF_SECONDS)
             else:
+                if resend is not None and status == 'completed':
+                    self._resend_later(held, output, resend)
                 return
+
+    def _resend_later(self, held: _HeldClaim, output: str, wait: float) -> None:
+        """Send one answer again in the background, so new work is not held up."""
+        task = asyncio.ensure_future(self._resend(held, output, wait))
+        self._resends.add(task)
+        task.add_done_callback(self._resends.discard)
+
+    async def _resend(self, held: _HeldClaim, output: str, wait: float) -> None:
+        """Give the platform an answer again for as long as it asks for it.
+
+        The text lives in this process only. If the process stops first, the
+        platform keeps showing the delivery as failed.
+        """
+        fire_id = held.work.fire_id
+        failures = 0
+        while True:
+            try:
+                await asyncio.sleep(wait)
+                # The current identity, not the claim's: the process may have been
+                # announced again since, and the claim token still names the run.
+                resend = await self._claimer.report(held.work, 'redeliver', output=output)
+            except asyncio.CancelledError:
+                self._emit(fire_id, 'unreachable', _OUTPUT_NOT_DELIVERED)
+                raise
+            except (ClaimLostError, MaivnHTTPError, httpx.HTTPError) as exc:
+                failures += 1
+                # A platform that forgot this process refuses it until the next
+                # heartbeat announces it again. These attempts outlast two of those.
+                forgotten = isinstance(exc, MaivnHTTPError) and exc.code in _FORGOTTEN_PROCESS
+                lasting = isinstance(exc, ClaimLostError) or not _is_transient(exc)
+                if failures == _MAX_REPORT_ATTEMPTS or (lasting and not forgotten):
+                    self._emit(fire_id, 'unreachable', _OUTPUT_NOT_DELIVERED)
+                    return
+                wait = _REANNOUNCE_WAIT_SECONDS if forgotten else _MAX_RETRY_BACKOFF_SECONDS
+            else:
+                if resend is None:
+                    return
+                # Failures are not forgotten: waits in between must not make this endless.
+                wait = resend
 
     def _emit(self, fire_id: str, event: ClaimEvent, detail: str | None) -> None:
         get_logger().debug('agent work %s fire=%s %s', event, fire_id, detail or '')
@@ -440,6 +515,9 @@ class WorkLoop:
 _INITIAL_RETRY_BACKOFF_SECONDS: Final = 0.5
 _MAX_RETRY_BACKOFF_SECONDS: Final = 8.0
 _MAX_REPORT_ATTEMPTS: Final = 5
+_REANNOUNCE_WAIT_SECONDS: Final = 15.0
+_ERROR_TYPE_PREFIX: Final = 'error_type:'
+_OUTPUT_NOT_DELIVERED: Final = 'the answer could not be delivered'
 
 
 async def _stop(task: asyncio.Future[None]) -> None:

@@ -52,7 +52,11 @@ from maivn._internal.private_placeholders import resolve_private_placeholders
 from maivn._internal.private_workspace import PrivateWorkspaceValues, workspace_scope
 from maivn._internal.reporting.context import get_current_reporter
 from maivn._internal.retained_dependencies import validated_retained_dependencies
-from maivn._internal.tool_authority import registration_safety_labels
+from maivn._internal.tool_authority import (
+    APPROVAL_REQUIRED_MESSAGE,
+    registration_safety_labels,
+    runs_without_approval,
+)
 
 if TYPE_CHECKING:
     from maivn_contracts.tools.model import RetainedToolResult
@@ -351,22 +355,28 @@ class LocalToolRuntime:
 
     def record_tool_approval(
         self, tool_call: ToolCall, *, arguments_delivered: bool = False
-    ) -> None:
+    ) -> str:
         """Record this stream's local human consent before submitting its response.
+
+        Returns the key ``withdraw_tool_approval`` takes when the response never arrived.
 
         ``arguments_delivered`` says the platform handed this process the call's real
         arguments (its SDK-only approval arguments). Consent is bound to the arguments
         the approval request carried, except in the cases
         ``_approval_arguments_filled_later`` names.
         """
-        self._tool_approvals.add(
-            self._approval_key(
-                tool_call,
-                bind_arguments=not self._approval_arguments_filled_later(
-                    tool_call, arguments_delivered=arguments_delivered
-                ),
-            )
+        key = self._approval_key(
+            tool_call,
+            bind_arguments=not self._approval_arguments_filled_later(
+                tool_call, arguments_delivered=arguments_delivered
+            ),
         )
+        self._tool_approvals.add(key)
+        return key
+
+    def withdraw_tool_approval(self, key: str) -> None:
+        """Forget consent whose response the platform did not accept."""
+        self._tool_approvals.discard(key)
 
     def _approval_arguments_filled_later(
         self, tool_call: ToolCall, *, arguments_delivered: bool
@@ -438,7 +448,7 @@ class LocalToolRuntime:
                     tool_call.call_id,
                     started=time.perf_counter(),
                     code='tool_authorization_required',
-                    message='Privileged tool execution requires authenticated approval.',
+                    message=APPROVAL_REQUIRED_MESSAGE,
                 ),
                 on_completed,
             )
@@ -457,7 +467,7 @@ class LocalToolRuntime:
             approval_keys & self._tool_approvals
         )
         self._tool_approvals.difference_update(approval_keys)
-        return not labels.requires_approval or labels.approval_policy == 'allow' or locally_approved
+        return runs_without_approval(labels) or locally_approved
 
     async def _execute_admitted_tool(self, execution: _ToolExecution) -> ToolOutcomeVariant:
         tool_call, tool = execution.call, execution.tool
@@ -1202,7 +1212,9 @@ async def collect_interrupt_value(
         prompt = f'{prompt}{list(dependency.choices)} '
     reporter = get_current_reporter()
     get_input = getattr(reporter, 'get_input', None)
-    if callable(get_input):
+    # An approval belongs to the author's own handler: a terminal prompt could neither show
+    # the call nor apply the author's rule.
+    if callable(get_input) and dependency.arg_name != '__tool_approval__':
         value = await asyncio.to_thread(
             get_input,
             prompt,
