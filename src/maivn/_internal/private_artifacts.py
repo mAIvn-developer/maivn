@@ -43,6 +43,7 @@ from maivn._internal._private_artifact_transfer import stream_private_bytes
 from maivn._internal.api.async_stream import run_blocking
 from maivn._internal.concurrency import run_with_timeout
 from maivn._internal.errors import AsyncContextError
+from maivn._internal.own_generated_files import uses_own_generated_custody
 from maivn._internal.tls import tls_context
 from maivn._internal.transport.leases import lease_transport
 
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
 
     from maivn_contracts.artifacts import GeneratedFile
 
+    from maivn._internal.own_generated_files import OwnGeneratedFiles
     from maivn._internal.transport.http import HttpJsonClient
 
 _PRIVATE_ARTIFACT_REFUSED = 'private_artifact_request_refused'
@@ -197,7 +199,9 @@ class PrivateArtifactsClient:
         vault_origin: str | None,
         vault_transport: httpx.AsyncBaseTransport | None,
         timeout_seconds: float,
+        own_generated_files: OwnGeneratedFiles | None = None,
     ) -> None:
+        self._own_generated_files = own_generated_files
         self._data_http_factory = data_http_factory
         self._vault_origin = vault_origin
         self._vault_transport = vault_transport
@@ -359,6 +363,8 @@ class PrivateArtifactsClient:
         retrieval_part: Literal['private_original', 'editable_source'] = 'private_original',
     ) -> VaultWorkRequest:
         """Resolve an exact reference from its original or a later authorized thread session."""
+        if uses_own_generated_custody(artifact_ref):
+            raise PrivateArtifactError
         resolved: VaultWorkRequest | None = None
         try:
             _proof_raw(proof)
@@ -409,12 +415,24 @@ class PrivateArtifactsClient:
             raise PrivateArtifactError
         return work
 
-    def download_source(self, artifact_ref: PrivateArtifactRef, *, session_id: str) -> bytes:
+    def download_source(
+        self, artifact_ref: PrivateArtifactRef, *, session_id: str, user_id: str | None = None
+    ) -> bytes:
         """Read one exact revision's encrypted editable source for a later SDK edit."""
-        return run_blocking(lambda: self.adownload_source(artifact_ref, session_id=session_id))
+        return run_blocking(
+            lambda: self.adownload_source(artifact_ref, session_id=session_id, user_id=user_id)
+        )
 
-    async def adownload_source(self, artifact_ref: PrivateArtifactRef, *, session_id: str) -> bytes:
-        """Resolve fresh source-specific authority and retrieve source bytes directly from Vault."""
+    async def adownload_source(
+        self, artifact_ref: PrivateArtifactRef, *, session_id: str, user_id: str | None = None
+    ) -> bytes:
+        """Resolve source-specific authority from the reference's vault."""
+        if uses_own_generated_custody(artifact_ref):
+            if self._own_generated_files is None or user_id is None:
+                raise PrivateArtifactError
+            return await self._own_generated_files.download(
+                artifact_ref, session_id=session_id, user_id=user_id, source=True
+            )
         proof = self.new_retrieval_proof()
         work = await self.aresolve(
             artifact_ref,
@@ -431,6 +449,7 @@ class PrivateArtifactsClient:
         proof: TransientVaultClientProof | None = None,
         session_id: str | None = None,
         chunk_bytes: int = _DEFAULT_CHUNK_BYTES,
+        user_id: str | None = None,
     ) -> bytes:
         """Download an exact message attachment or previously authorized work.
 
@@ -444,6 +463,7 @@ class PrivateArtifactsClient:
                 proof=proof,
                 session_id=session_id,
                 chunk_bytes=chunk_bytes,
+                user_id=user_id,
             )
         )
 
@@ -454,8 +474,20 @@ class PrivateArtifactsClient:
         proof: TransientVaultClientProof | None = None,
         session_id: str | None = None,
         chunk_bytes: int = _DEFAULT_CHUNK_BYTES,
+        user_id: str | None = None,
     ) -> bytes:
         """Collect verified private ranges within the work's admitted byte bound."""
+        if isinstance(work, PrivateArtifactRef) and uses_own_generated_custody(work):
+            if (
+                self._own_generated_files is None
+                or user_id is None
+                or session_id is None
+                or proof is not None
+            ):
+                raise PrivateArtifactError
+            return await self._own_generated_files.download(
+                work, session_id=session_id, user_id=user_id
+            )
         resolved, selected_proof = await self._download_work(
             work, proof=proof, session_id=session_id
         )
@@ -468,7 +500,7 @@ class PrivateArtifactsClient:
             content.extend(chunk)
         return bytes(content)
 
-    def download_to(
+    def download_to(  # noqa: PLR0913 - preserve the public streaming download options
         self,
         work: VaultWorkRequest | PrivateArtifactRef,
         path: str | PathLike[str],
@@ -476,6 +508,7 @@ class PrivateArtifactsClient:
         proof: TransientVaultClientProof | None = None,
         session_id: str | None = None,
         chunk_bytes: int = _DEFAULT_CHUNK_BYTES,
+        user_id: str | None = None,
     ) -> Path:
         """Stream private bytes to a local file, replacing it only after success.
 
@@ -489,10 +522,11 @@ class PrivateArtifactsClient:
                 proof=proof,
                 session_id=session_id,
                 chunk_bytes=chunk_bytes,
+                user_id=user_id,
             ),
         )
 
-    async def adownload_to(
+    async def adownload_to(  # noqa: PLR0913 - preserve the public streaming download options
         self,
         work: VaultWorkRequest | PrivateArtifactRef,
         path: str | PathLike[str],
@@ -500,8 +534,17 @@ class PrivateArtifactsClient:
         proof: TransientVaultClientProof | None = None,
         session_id: str | None = None,
         chunk_bytes: int = _DEFAULT_CHUNK_BYTES,
+        user_id: str | None = None,
     ) -> Path:
         """Save bounded ranges atomically, cleaning partial bytes on failure or cancellation."""
+        if isinstance(work, PrivateArtifactRef) and uses_own_generated_custody(work):
+
+            async def local() -> AsyncGenerator[bytes, None]:
+                yield await self.adownload(
+                    work, proof=proof, session_id=session_id, user_id=user_id
+                )
+
+            return await _save_private_stream(path, local())
         resolved, selected_proof = await self._download_work(
             work, proof=proof, session_id=session_id
         )
@@ -686,6 +729,8 @@ class PrivateArtifactsClient:
         filename: str | None = None,
         include_redacted_exports: bool = False,
     ) -> VaultWorkRequest:
+        if isinstance(work, PrivateArtifactRef) and uses_own_generated_custody(work):
+            raise PrivateArtifactError
         resolved: VaultWorkRequest | None = None
         if type(include_redacted_exports) is not bool:
             raise PrivateArtifactError

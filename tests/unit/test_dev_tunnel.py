@@ -362,7 +362,7 @@ print('https://proof-local-only.trycloudflare.com', flush=True)
 time.sleep(60)
 """,
     )
-    with CloudflaredTunnel(12345, startup_timeout=3) as tunnel:
+    with CloudflaredTunnel(12345) as tunnel:
         assert tunnel.public_url == 'https://proof-local-only.trycloudflare.com'
         assert processes[0].poll() is None
         arguments = processes[0].args
@@ -390,7 +390,9 @@ def test_cloudflared_failed_start_cleans_child(
 ) -> None:
     """Failure before startup must clean up too, without echoing untrusted process logs."""
     processes = fake_cloudflared(monkeypatch, tmp_path, script)
-    with pytest.raises(RuntimeError, match=expected), CloudflaredTunnel(12345, startup_timeout=0.5):
+    # A new process can need seconds to start, and has to have exited before this limit.
+    tunnel = CloudflaredTunnel(12345, startup_timeout=0.5 if expected == 'timed out' else 45)
+    with pytest.raises(RuntimeError, match=expected), tunnel:
         pytest.fail('A failed startup cannot report a usable public URL')
     assert processes[0].poll() is not None
     assert 'private-token' not in str(capsys.readouterr())
@@ -455,7 +457,7 @@ def test_wait_dispatches_interrupt_before_child_exits(
         tmp_path,
         ("import time; print('https://proof.trycloudflare.com', flush=True); time.sleep(3)"),
     )
-    with CloudflaredTunnel(12345, startup_timeout=3) as tunnel:
+    with CloudflaredTunnel(12345) as tunnel:
         interrupt = Timer(0.2, _thread.interrupt_main)
         started = time.monotonic()
         interrupt.start()

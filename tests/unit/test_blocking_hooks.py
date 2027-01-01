@@ -20,13 +20,13 @@ from maivn._internal.compat.decorators import (
     PrivateDataDependency,
     ToolDependency,
 )
+from maivn._internal.compat.mcp import MCPToolTarget
 from maivn._internal.models import StreamEvent, ToolMetadata
 from maivn._internal.scope.execution_hooks import (
     scope_execution_hooks,
     stream_with_member_hooks,
     stream_with_scope_hooks,
 )
-from maivn._internal.scope.tools import _MCPToolTarget
 from maivn._internal.tool_runtime import HookFiring, LocalToolRuntime
 from maivn.events import normalize_stream_event
 from tests.unit._internal.test_tool_runtime import _tool_start_event
@@ -259,7 +259,7 @@ def test_scope_hook_in_tool_mode_blocks_mcp_tools() -> None:
 
     tool = ToolMetadata(
         name='files__delete',
-        target=_MCPToolTarget(server=_Server(), tool_name='delete', default_args={}),  # type: ignore[arg-type]
+        target=MCPToolTarget(server=_Server(), tool_name='delete', default_args={}),  # type: ignore[arg-type]
         metadata={'mcp_server': 'files', 'mcp_tool': 'delete'},
         before_execute=_blocker(),
     )

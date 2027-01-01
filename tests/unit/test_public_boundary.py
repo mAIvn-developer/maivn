@@ -47,7 +47,13 @@ FORBIDDEN_TOPOLOGY_TERMS = (
 # Shipped source only (never `tests/`): tests intentionally exercise the
 # retired env var names to prove the SDK now ignores them.
 TOPOLOGY_BOUNDARY_ROOT = SDK_ROOT / 'src'
-TOPOLOGY_BOUNDARY_FILES = (SDK_ROOT / 'README.md',)
+TOPOLOGY_BOUNDARY_FILES = (SDK_ROOT / 'README.md', SDK_ROOT / 'REFERENCE.md')
+
+
+def test_public_guides_describe_private_data_without_internal_terminology() -> None:
+    """Describe which values a caller receives in both public guides."""
+    for guide in TOPOLOGY_BOUNDARY_FILES:
+        assert 'placeholder' not in guide.read_text(encoding='utf-8').lower(), guide.name
 
 
 def test_public_sdk_never_names_backend_service_topology() -> None:
@@ -138,10 +144,10 @@ def test_exact_caller_model_override_is_serialized_without_sdk_resolution() -> N
     assert payload['model'] == 'synthetic-model-id'
 
 
-def test_the_contracts_minimum_includes_the_approval_rule() -> None:
-    """maivn-contracts decides which tools need an approval; before 0.1.12 only privileged ones."""
+def test_the_contracts_minimum_includes_action_reviews() -> None:
+    """Approval choices and grouped actions require the updated tool contract."""
     manifest = Path(__file__).resolve().parents[2] / 'pyproject.toml'
     dependencies = tomllib.loads(manifest.read_text(encoding='utf-8'))['project']['dependencies']
     [contracts] = [item for item in dependencies if item.startswith('maivn-contracts')]
     minimum = contracts.split('>=')[1].split(',')[0]
-    assert tuple(int(part) for part in minimum.split('.')) >= (0, 1, 12)
+    assert tuple(int(part) for part in minimum.split('.')) >= (0, 1, 13)

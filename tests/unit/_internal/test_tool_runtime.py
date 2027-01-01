@@ -9,6 +9,7 @@ import pytest
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Mapping
+    from typing import LiteralString
 
     from maivn_contracts.tools import ToolOutcomeVariant
 
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
 
 from maivn_contracts.tools import ErrorToolOutcome, OkToolOutcome, ToolCall
 from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, field_validator
+from pydantic_core import PydanticCustomError
 
 from maivn._internal import tool_runtime as tool_runtime_module
 from maivn._internal.compat.decorators import (
@@ -752,6 +754,119 @@ def test_validation_failure_names_fields_without_echoing_inputs() -> None:
     assert 'SECRET-INPUT-SENTINEL' not in outcome.error.message
 
 
+@pytest.mark.parametrize(
+    'code',
+    [
+        'sdk_tool_validation_error',
+        'tool_blocked_by_hook',
+        'tool_refused_by_person',
+        'private_tool_execution_requires_vault',
+        'CUSTOM-SENSITIVE-CODE',
+    ],
+)
+def test_tool_exception_cannot_claim_a_trusted_error_or_echo_private_text(code: str) -> None:
+    """Neither custom error labels nor their free text grant a trusted refusal."""
+
+    class LocalError(ValueError):
+        sdk_error_code = code
+
+    def run() -> None:
+        message = 'private example value'
+        raise LocalError(message)
+
+    runtime = LocalToolRuntime(
+        [_tool('run', run)], private_data={'person': 'private example value'}
+    )
+    outcome = asyncio.run(runtime.outcome_for_event(_tool_start_event('run')))
+    assert isinstance(outcome, ErrorToolOutcome)
+    assert outcome.error.code == 'sdk_tool_error'
+    assert 'private example value' not in outcome.model_dump_json()
+    assert 'CUSTOM-SENSITIVE-CODE' not in outcome.model_dump_json()
+
+
+def test_tool_key_error_does_not_disclose_a_missing_private_value() -> None:
+    """Only the SDK's own missing declaration is a diagnostic about a registered name."""
+
+    def run() -> None:
+        value = 'private result value'
+        raise KeyError(value)
+
+    runtime = LocalToolRuntime(
+        [_tool('run', run)], private_data={'account': 'private result value'}
+    )
+    outcome = asyncio.run(runtime.outcome_for_event(_tool_start_event('run')))
+    assert isinstance(outcome, ErrorToolOutcome)
+    assert outcome.error.code == 'sdk_tool_error'
+    assert 'private result value' not in outcome.model_dump_json()
+
+
+@pytest.mark.parametrize(
+    'label', ['client-provided-label', 'workbook_matrix_requires_rows_client_provided_label']
+)
+def test_custom_rule_names_do_not_repeat_an_input_in_messages_or_logs(
+    caplog: pytest.LogCaptureFixture,
+    label: str,
+) -> None:
+    """A custom rule can take its name and message directly from user input."""
+
+    class Label(BaseModel):
+        text: str
+
+        @field_validator('text')
+        @classmethod
+        def check_text(cls, value: str) -> str:
+            # The test deliberately supplies attacker-controlled dynamic strings.
+            raise PydanticCustomError(cast('LiteralString', value), cast('LiteralString', value))
+
+    runtime = LocalToolRuntime([_tool('check', Label)], private_data=None)
+    outcome = asyncio.run(
+        runtime.outcome_for_event(_tool_start_event('check', arguments={'text': label}))
+    )
+    assert isinstance(outcome, ErrorToolOutcome)
+    assert outcome.error.code == 'sdk_tool_validation_error'
+    assert label not in outcome.model_dump_json()
+    assert label not in caplog.text
+    assert 'text' in outcome.error.message
+
+
+def test_a_claimed_validation_error_is_not_a_real_validator_message() -> None:
+    """A tool claiming the validator's label cannot author a message in model history."""
+
+    class DeclaredError(ValueError):
+        sdk_error_code = 'sdk_tool_validation_error'
+
+    def run() -> None:
+        message = 'customer supplied error content'
+        raise DeclaredError(message)
+
+    runtime = LocalToolRuntime([_tool('run', run)], private_data=None)
+    outcome = asyncio.run(runtime.outcome_for_event(_tool_start_event('run')))
+    assert isinstance(outcome, ErrorToolOutcome)
+    assert outcome.error.code == 'sdk_tool_error'
+    assert 'customer supplied error content' not in outcome.model_dump_json()
+
+
+def test_validation_hides_private_dictionary_keys_in_output_and_logs(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A validation location can include a private input key as well as schema fields."""
+
+    class Counts(BaseModel):
+        items: dict[str, int]
+
+    runtime = LocalToolRuntime([_tool('counts', Counts)], private_data={'name': 'private_key'})
+    outcome = asyncio.run(
+        runtime.outcome_for_event(
+            _tool_start_event('counts', arguments={'items': {'private_key': 'bad count'}})
+        )
+    )
+    assert isinstance(outcome, ErrorToolOutcome)
+    assert outcome.error.code == 'sdk_tool_validation_error'
+    for value in ('private_key', 'bad count'):
+        assert value not in caplog.text
+        assert value not in outcome.model_dump_json()
+
+
 @pytest.mark.parametrize('private_workspace', [False, True])
 def test_overlap_recovery_is_fixed_text_in_both_custodies(*, private_workspace: bool) -> None:
     """Range identifiers in the exception never enter the recovery message."""
@@ -872,6 +987,96 @@ def _revision_lineage(
         'parent_call_id': parent_call_id,
         'relation': 'dependency_revision',
     }
+
+
+@pytest.mark.parametrize('field', ['session_id', 'agent_id', 'invocation_id'])
+def test_unnamed_lookup_never_crosses_a_conversation_or_member(field: str) -> None:
+    """Older servers can omit the named source. They still cannot join unrelated calls."""
+    acted: list[str] = []
+
+    def lookup() -> str:
+        return 'Somebody else'
+
+    @depends_on_tool(lookup, arg_name='entry')
+    def send(entry: str) -> None:
+        acted.append(entry)
+
+    runtime = LocalToolRuntime([_tool('lookup', lookup), _tool('send', send)], private_data=None)
+    assert isinstance(
+        asyncio.run(runtime.outcome_for_event(_tool_start_event('lookup'))), OkToolOutcome
+    )
+    line = {'session_id': 'ses-tool-runtime', 'invocation_id': 'inv-tool-runtime', field: 'other'}
+    result = asyncio.run(runtime.outcome_for_event(_tool_start_event('send', lineage=line)))
+    assert isinstance(result, ErrorToolOutcome)
+    assert result.error.code == 'tool_dependency_unavailable'
+    assert not acted
+
+
+@pytest.mark.parametrize('field', ['session_id', 'agent_id'])
+def test_a_revision_cannot_inherit_another_members_failed_form(field: str) -> None:
+    """A failed form, parent and correction must belong to the same owner."""
+
+    class Source(BaseModel):
+        value: int
+
+    @depends_on_tool('source', 'source', revision_policy='on_validation_error')
+    class Form(BaseModel):
+        source: Source
+        limit: int = Field(gt=0)
+
+    runtime = LocalToolRuntime([_tool('source', Source), _tool('form', Form)], private_data=None)
+    first = _tool_start_event('source', {'value': 2}, call_id='original')
+    form = _tool_start_event('form', {'limit': 0}, call_id='failed')
+    assert isinstance(asyncio.run(runtime.outcome_for_event(first)), OkToolOutcome)
+    failure = asyncio.run(runtime.outcome_for_event(form))
+    assert isinstance(failure, ErrorToolOutcome)
+    assert failure.error.code == 'sdk_tool_validation_error'
+    line = _revision_lineage(root_call_id='failed', parent_call_id='original')
+    attempt = _tool_start_event(
+        'source', {'value': 3}, call_id='correction', lineage={**line, field: 'other'}
+    )
+    refused = asyncio.run(runtime.outcome_for_event(attempt))
+    assert isinstance(refused, ErrorToolOutcome)
+    assert refused.error.code == 'sdk_dependency_revision_invalid_lineage'
+    retry = _tool_start_event('source', {'value': 4}, call_id='correction', lineage=line)
+    assert isinstance(asyncio.run(runtime.outcome_for_event(retry)), OkToolOutcome)
+
+
+def test_missing_source_does_not_wait_for_someone_elses_unfinished_lookup() -> None:
+    """A member with no source must not stall on another member's work."""
+    started = asyncio.Event()
+
+    async def lookup() -> str:
+        started.set()
+        await asyncio.Event().wait()
+        return 'unreachable'
+
+    @depends_on_tool(lookup, arg_name='entry')
+    def send(entry: str) -> None:
+        pytest.fail(f'unexpected call {entry!r}')
+
+    runtime = LocalToolRuntime([_tool('lookup', lookup), _tool('send', send)], private_data=None)
+
+    async def scenario() -> None:
+        pending = asyncio.create_task(runtime.outcome_for_event(_tool_start_event('lookup')))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=3)
+            line = {
+                'session_id': 'ses-tool-runtime',
+                'invocation_id': 'inv-tool-runtime',
+                'agent_id': 'other',
+            }
+            result = await asyncio.wait_for(
+                runtime.outcome_for_event(_tool_start_event('send', lineage=line)), timeout=1
+            )
+            assert isinstance(result, ErrorToolOutcome)
+            assert result.error.code == 'tool_dependency_unavailable'
+        finally:
+            pending.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+
+    asyncio.run(scenario())
 
 
 def test_dependency_revision_rebuilds_an_opted_nested_constructor_chain() -> None:
@@ -1173,14 +1378,13 @@ def test_dependency_revision_allows_one_concurrent_generation_winner(
     original = runtime._call_target_in_order  # pyright: ignore[reportPrivateUsage] # noqa: SLF001
 
     async def delayed_call(
-        tool: ToolMetadata,
+        execution: tool_runtime_module._ToolExecution,  # pyright: ignore[reportPrivateUsage]
         arguments: Mapping[str, object],
         assess_workspace: Callable[[], Awaitable[None]],
-        tool_call: ToolCall,
     ) -> object:
         entered.set()
         await release.wait()
-        return await original(tool, arguments, assess_workspace, tool_call)
+        return await original(execution, arguments, assess_workspace)
 
     async def scenario() -> tuple[object, object]:
         await runtime.outcome_for_event(
@@ -1203,7 +1407,8 @@ def test_dependency_revision_allows_one_concurrent_generation_winner(
                 ),
             )
         )
-        await entered.wait()
+        # A failed dispatch must not leave the test waiting forever.
+        await asyncio.wait_for(entered.wait(), timeout=5)
         second = await runtime.outcome_for_event(
             _tool_start_event(
                 'source',
@@ -1357,6 +1562,36 @@ def test_canonical_interrupt_runtime_executes_resumed_human_argument_once() -> N
     assert isinstance(outcome, OkToolOutcome)
     assert outcome.result == 'Hello Ada'
     assert asked == []
+
+
+@pytest.mark.parametrize('canonical', [False, True])
+def test_answered_tool_failure_does_not_repeat_the_reply(
+    caplog: pytest.LogCaptureFixture, *, canonical: bool
+) -> None:
+    """A typed answer can contain private text without a separate declaration."""
+    marker = 'synthetic-reply-detail-614'
+    observed: list[str] = []
+    seen: list[object] = []
+
+    @depends_on_interrupt(arg_name='user_name', input_handler=lambda _prompt: marker)
+    def greet(user_name: str) -> str:
+        observed.append(user_name)
+        raise RuntimeError(user_name)
+
+    def after(payload: dict[str, object]) -> None:
+        seen.append(payload['error'])
+
+    metadata = _tool('greet', greet).model_copy(update={'after_execute': after})
+    runtime = LocalToolRuntime([metadata], private_data=None, canonical_interrupts=canonical)
+    event = _tool_start_event('greet', {'user_name': marker} if canonical else {})
+    outcome = asyncio.run(runtime.outcome_for_event(event))
+    assert isinstance(outcome, ErrorToolOutcome)
+    assert outcome.error.code == 'sdk_tool_error'
+    assert observed == [marker]
+    assert len(seen) == 1
+    assert marker not in outcome.model_dump_json()
+    assert marker not in str(seen)
+    assert marker not in caplog.text
 
 
 def test_interrupt_dependency_prefers_active_studio_reporter() -> None:
@@ -1570,6 +1805,121 @@ def test_an_unregistered_placeholder_is_left_alone() -> None:
 
     assert isinstance(outcome, OkToolOutcome)
     assert seen['url'] == '{_{missing}_}'
+
+
+def _routed_start(
+    name: str,
+    *,
+    member: str,
+    source_member: str,
+    producer: str = 'lookup',
+    key: str = 'latest',
+) -> StreamEvent:
+    lineage = {'session_id': 'team', 'invocation_id': 'inv', 'agent_id': member}
+    event = _tool_start_event(name, call_id='deliver', lineage=lineage)
+    payload = {
+        **event.payload,
+        'sdk_dependency_sources': {
+            'entry': {**lineage, 'agent_id': source_member, 'call_id': key, 'tool_id': producer},
+        },
+    }
+    return event.model_copy(update={'data': {'payload': payload}})
+
+
+@pytest.mark.parametrize(
+    ('member', 'source_member', 'producer', 'key', 'expected'),
+    [
+        ('sales', 'sales', 'lookup', 'latest', 'right'),
+        ('support', 'support', 'lookup', 'latest', 'other'),
+        ('sales', 'support', 'lookup', 'latest', None),
+        ('sales', 'sales', 'different', 'latest', None),
+        ('sales', 'sales', 'lookup', 'missing', None),
+    ],
+)
+def test_sdk_uses_only_the_named_result_of_the_named_member(
+    member: str,
+    source_member: str,
+    producer: str,
+    key: str,
+    expected: str | None,
+) -> None:
+    """A name alone or a call ID shared between members cannot identify an input."""
+    acted: list[str] = []
+
+    def lookup(text: str) -> str:
+        return text
+
+    @depends_on_tool(lookup, arg_name='entry')
+    def send(entry: str) -> None:
+        acted.append(entry)
+
+    runtime = LocalToolRuntime([_tool('lookup', lookup), _tool('send', send)], private_data=None)
+    for actor, key_id, text in [
+        ('sales', 'first', 'old'),
+        ('sales', 'latest', 'right'),
+        ('support', 'latest', 'other'),
+    ]:
+        frame = _tool_start_event(
+            'lookup',
+            {'text': text},
+            call_id=key_id,
+            lineage={'session_id': 'team', 'invocation_id': 'inv', 'agent_id': actor},
+        )
+        assert isinstance(asyncio.run(runtime.outcome_for_event(frame)), OkToolOutcome)
+    event = _routed_start(
+        'send', member=member, source_member=source_member, producer=producer, key=key
+    )
+    outcome = asyncio.run(runtime.outcome_for_event(event))
+    if expected is None:
+        assert isinstance(outcome, ErrorToolOutcome)
+        assert acted == []
+    else:
+        assert isinstance(outcome, OkToolOutcome)
+        assert acted == [expected]
+
+
+@pytest.mark.parametrize('good', ['lead', 'peer'])
+def test_cancelling_a_teammate_lookup_keeps_the_named_result(good: str) -> None:
+    """Even when both members have the same call ID, only the cancelled result is absent."""
+    started = asyncio.Event()
+    acted: list[str] = []
+
+    async def lookup(text: str) -> str:
+        if text == 'cancel':
+            started.set()
+            await asyncio.Event().wait()
+        return text
+
+    @depends_on_tool(lookup, arg_name='entry')
+    def send(entry: str) -> None:
+        acted.append(entry)
+
+    runtime = LocalToolRuntime([_tool('lookup', lookup), _tool('send', send)], private_data=None)
+    other = 'lead' if good == 'peer' else 'peer'
+
+    def attempt(member: str, text: str) -> StreamEvent:
+        return _tool_start_event(
+            'lookup',
+            {'text': text},
+            call_id='latest',
+            lineage={'session_id': 'team', 'invocation_id': 'inv', 'agent_id': member},
+        )
+
+    async def scenario() -> None:
+        unfinished = asyncio.create_task(runtime.outcome_for_event(attempt(other, 'cancel')))
+        await asyncio.wait_for(started.wait(), timeout=3)
+        assert isinstance(await runtime.outcome_for_event(attempt(good, 'correct')), OkToolOutcome)
+        unfinished.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await unfinished
+        for member in (other, good):
+            outcome = await runtime.outcome_for_event(
+                _routed_start('send', member=member, source_member=member)
+            )
+            assert isinstance(outcome, OkToolOutcome if member == good else ErrorToolOutcome)
+        assert acted == ['correct']
+
+    asyncio.run(scenario())
 
 
 def test_a_repeat_call_does_not_replace_the_value_a_consumer_will_be_injected() -> None:

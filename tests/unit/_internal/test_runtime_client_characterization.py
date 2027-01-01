@@ -163,16 +163,16 @@ def test_client_exposes_v1_execution_settings_from_overrides() -> None:
     assert client.client_timezone == 'UTC'
 
 
-def test_local_vault_cannot_combine_with_an_explicit_store() -> None:
-    """A local vault configuration is refused next to an explicit private store."""
-    with pytest.raises(
-        ValueError, match=r'^local_vault cannot be combined with an explicit private_data_store\.$'
-    ):
-        _client(
-            lambda _request: httpx.Response(HTTPStatus.OK),
-            private_data_store=InMemoryPrivateDataStore(),
-            local_vault=LocalVaultConfig(),
-        )
+def test_local_vault_beside_an_explicit_store_is_for_documents_only() -> None:
+    """The explicit store keeps thread values; the folder and key are for documents."""
+    store = InMemoryPrivateDataStore()
+    client = _client(
+        lambda _request: httpx.Response(HTTPStatus.OK),
+        private_data_store=store,
+        local_vault=LocalVaultConfig(),
+    )
+    assert client._automatic_vault is None  # noqa: SLF001 # pyright: ignore[reportPrivateUsage]
+    assert client._private_data_store is store  # noqa: SLF001 # pyright: ignore[reportPrivateUsage]
 
 
 @pytest.mark.parametrize(

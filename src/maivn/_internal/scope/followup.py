@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from maivn._internal.api.async_stream import close_async_iterator, run_blocking
+from maivn._internal.choice_stream import CheckpointReply, checkpoint_id_kind
+from maivn._internal.client_stream import interrupt_response
 from maivn._internal.compat.interrupts import FollowupQuestion
 from maivn._internal.compat.invocation import (
     coerce_structured_response,
@@ -90,12 +92,12 @@ class FollowupInvocationBuilder:
         """Forward the complete synchronous stream surface with follow-up policy."""
         stream = cast('Callable[..., Iterator[StreamEvent]]', self._scope.stream)
         events = stream(messages, **self._kwargs(kwargs))
-        return self._resolve_stream(events)
+        return self._resolve_stream(events, kwargs)
 
     def astream(self, messages: SdkMessagesInput, **kwargs: Any) -> AsyncIterator[StreamEvent]:
         """Forward the complete asynchronous stream surface with follow-up policy."""
         stream = cast('Callable[..., AsyncIterator[StreamEvent]]', self._scope.astream)
-        return self._resolve_astream(stream(messages, **self._kwargs(kwargs)))
+        return self._resolve_astream(stream(messages, **self._kwargs(kwargs)), kwargs)
 
     def _kwargs(self, kwargs: Mapping[str, Any]) -> dict[str, Any]:
         forwarded = dict(kwargs)
@@ -113,13 +115,40 @@ class FollowupInvocationBuilder:
         options = kwargs.get('options')
         return options.thread_id if isinstance(options, RunOptions) else None
 
-    def _resolve_stream(self, events: Iterator[StreamEvent]) -> Iterator[StreamEvent]:
+    def _subject(
+        self, kwargs: Mapping[str, Any], event: StreamEvent, question: FollowupQuestion
+    ) -> str | None:
+        """Scope a saved question to this turn. Legacy follow-ups keep their original path."""
+        if checkpoint_id_kind(question.checkpoint_id) != 'followup':
+            return None
+        options = kwargs.get('options')
+        current = options if isinstance(options, RunOptions) else RunOptions()
+        config = self._client().config
+        thread = self._thread_id(kwargs) or config.thread_id
+        if (
+            event.event_type != 'interrupt_required'
+            or event.data.get('session_id') != question.session_id
+            or (thread is not None and thread != question.thread_id)
+            or (current.session_id is not None and current.session_id != question.session_id)
+            or question.thread_id in {'.', '..'}
+            or any(c in question.thread_id for c in '/\\?#%')
+        ):
+            message = 'The follow-up did not match the current run.'
+            raise ValueError(message)
+        if 'user_id' in current.model_fields_set:
+            return current.user_id
+        return config.default_user_id or current.user_id
+
+    def _resolve_stream(
+        self, events: Iterator[StreamEvent], kwargs: Mapping[str, Any]
+    ) -> Iterator[StreamEvent]:
         for event in events:
             yield event
             followup = _followup_from_event(event)
             if followup is None:
                 continue
             question, schema = followup
+            subject = self._subject(kwargs, event, question)
             try:
                 answer = self._config.input_handler(question, schema)
                 if inspect.isawaitable(answer):
@@ -129,16 +158,21 @@ class FollowupInvocationBuilder:
                 # No input is not an answer. Keep consuming the server-owned
                 # checkpoint timeout or cancellation instead of abandoning the run.
                 continue
-            self._client().submit_interrupt_response(
+            if subject is not None:
+                answer = CheckpointReply(interrupt_response(answer), subject)
+            accepted = self._client().submit_interrupt_response(
                 question.thread_id,
                 question.checkpoint_id,
                 answer=answer,
                 responded_by='sdk-user',
             )
+            if subject is not None:
+                _check_target(question, accepted.thread_id, accepted.session_id)
 
     async def _resolve_astream(
         self,
         events: AsyncIterator[StreamEvent],
+        kwargs: Mapping[str, Any],
     ) -> AsyncIterator[StreamEvent]:
         try:
             async for event in events:
@@ -147,6 +181,7 @@ class FollowupInvocationBuilder:
                 if followup is None:
                     continue
                 question, schema = followup
+                subject = self._subject(kwargs, event, question)
                 try:
                     answer = self._config.input_handler(question, schema)
                     if inspect.isawaitable(answer):
@@ -155,12 +190,16 @@ class FollowupInvocationBuilder:
                     # Match the synchronous path: an unavailable handler leaves the
                     # checkpoint pending until the server resolves its outcome.
                     continue
-                await self._client().asubmit_interrupt_response(
+                if subject is not None:
+                    answer = CheckpointReply(interrupt_response(answer), subject)
+                accepted = await self._client().asubmit_interrupt_response(
                     question.thread_id,
                     question.checkpoint_id,
                     answer=answer,
                     responded_by='sdk-user',
                 )
+                if subject is not None:
+                    _check_target(question, accepted.thread_id, accepted.session_id)
         finally:
             await close_async_iterator(events)
 
@@ -170,6 +209,12 @@ class FollowupInvocationBuilder:
             'Client',
             getattr(self._scope, '_client'),  # noqa: B009 - intentional private proxy seam.
         )
+
+
+def _check_target(question: FollowupQuestion, thread_id: str, session_id: str) -> None:
+    if thread_id != question.thread_id or session_id != question.session_id:
+        message = 'The follow-up answer did not resume the requested run.'
+        raise ValueError(message)
 
 
 def _followup_from_event(event: StreamEvent) -> tuple[FollowupQuestion, JsonObject] | None:

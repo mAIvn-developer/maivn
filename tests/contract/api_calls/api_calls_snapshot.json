@@ -1220,6 +1220,373 @@
   },
   {
    "body": null,
+   "driver": "own_generated_document",
+   "enumerated": [
+    "artifact",
+    "artifact.effective_retention",
+    "artifact.producer",
+    "artifact.retrieval_action"
+   ],
+   "method": "DELETE",
+   "path": "/v1/resources/own-vault/generated-files/own_gen_dddddddddddddddddddddddddddddddd",
+   "query": [
+    "session_id"
+   ],
+   "reads": [
+    "artifact",
+    "artifact.artifact_id",
+    "artifact.created_at",
+    "artifact.creation_receipt_id",
+    "artifact.custody",
+    "artifact.deletion_receipt_id",
+    "artifact.display_label",
+    "artifact.effective_retention",
+    "artifact.effective_retention.expires_at",
+    "artifact.effective_retention.policy_snapshot_id",
+    "artifact.effective_retention.retention_class",
+    "artifact.kind",
+    "artifact.logical_output_id",
+    "artifact.mime_type",
+    "artifact.producer",
+    "artifact.producer.attempt_id",
+    "artifact.producer.call_id",
+    "artifact.producer.dispatch_id",
+    "artifact.producer.producer_class",
+    "artifact.producer.producer_id",
+    "artifact.producer.root_invocation_id",
+    "artifact.producer.session_id",
+    "artifact.retrieval_action",
+    "artifact.retrieval_action.relation",
+    "artifact.revision",
+    "artifact.state",
+    "artifact.supersedes_artifact_id",
+    "nonce",
+    "resource_id",
+    "state"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "own_generated_document",
+   "enumerated": [
+    "artifact",
+    "artifact.effective_retention",
+    "artifact.producer",
+    "artifact.retrieval_action"
+   ],
+   "method": "GET",
+   "path": "/v1/resources/own-vault/generated-files/by-slot",
+   "query": [
+    "call_id",
+    "output_index",
+    "session_id"
+   ],
+   "reads": [
+    "artifact",
+    "artifact.artifact_id",
+    "artifact.created_at",
+    "artifact.creation_receipt_id",
+    "artifact.custody",
+    "artifact.deletion_receipt_id",
+    "artifact.display_label",
+    "artifact.effective_retention",
+    "artifact.effective_retention.expires_at",
+    "artifact.effective_retention.policy_snapshot_id",
+    "artifact.effective_retention.retention_class",
+    "artifact.kind",
+    "artifact.logical_output_id",
+    "artifact.mime_type",
+    "artifact.producer",
+    "artifact.producer.attempt_id",
+    "artifact.producer.call_id",
+    "artifact.producer.dispatch_id",
+    "artifact.producer.producer_class",
+    "artifact.producer.producer_id",
+    "artifact.producer.root_invocation_id",
+    "artifact.producer.session_id",
+    "artifact.retrieval_action",
+    "artifact.retrieval_action.relation",
+    "artifact.revision",
+    "artifact.state",
+    "artifact.supersedes_artifact_id"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "own_generated_document",
+   "enumerated": [
+    "artifact",
+    "artifact.effective_retention",
+    "artifact.producer",
+    "artifact.retrieval_action"
+   ],
+   "method": "GET",
+   "path": "/v1/resources/own-vault/generated-files/own_gen_dddddddddddddddddddddddddddddddd",
+   "query": [
+    "session_id"
+   ],
+   "reads": [
+    "artifact",
+    "artifact.artifact_id",
+    "artifact.created_at",
+    "artifact.creation_receipt_id",
+    "artifact.custody",
+    "artifact.deletion_receipt_id",
+    "artifact.display_label",
+    "artifact.effective_retention",
+    "artifact.effective_retention.expires_at",
+    "artifact.effective_retention.policy_snapshot_id",
+    "artifact.effective_retention.retention_class",
+    "artifact.kind",
+    "artifact.logical_output_id",
+    "artifact.mime_type",
+    "artifact.producer",
+    "artifact.producer.attempt_id",
+    "artifact.producer.call_id",
+    "artifact.producer.dispatch_id",
+    "artifact.producer.producer_class",
+    "artifact.producer.producer_id",
+    "artifact.producer.root_invocation_id",
+    "artifact.producer.session_id",
+    "artifact.retrieval_action",
+    "artifact.retrieval_action.relation",
+    "artifact.revision",
+    "artifact.state",
+    "artifact.supersedes_artifact_id",
+    "nonce",
+    "resource_id",
+    "state"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "own_generated_document",
+   "enumerated": [
+    "artifact",
+    "artifact.effective_retention",
+    "artifact.producer",
+    "artifact.retrieval_action"
+   ],
+   "method": "GET",
+   "path": "/v1/resources/own-vault/generated-files/own_gen_dddddddddddddddddddddddddddddddd",
+   "query": [
+    "session_id"
+   ],
+   "reads": [
+    "artifact",
+    "artifact.artifact_id",
+    "artifact.created_at",
+    "artifact.creation_receipt_id",
+    "artifact.custody",
+    "artifact.deletion_receipt_id",
+    "artifact.display_label",
+    "artifact.effective_retention",
+    "artifact.effective_retention.expires_at",
+    "artifact.effective_retention.policy_snapshot_id",
+    "artifact.effective_retention.retention_class",
+    "artifact.kind",
+    "artifact.logical_output_id",
+    "artifact.mime_type",
+    "artifact.producer",
+    "artifact.producer.attempt_id",
+    "artifact.producer.call_id",
+    "artifact.producer.dispatch_id",
+    "artifact.producer.producer_class",
+    "artifact.producer.producer_id",
+    "artifact.producer.root_invocation_id",
+    "artifact.producer.session_id",
+    "artifact.retrieval_action",
+    "artifact.retrieval_action.relation",
+    "artifact.revision",
+    "artifact.state",
+    "artifact.supersedes_artifact_id",
+    "nonce",
+    "resource_id",
+    "state"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "own_generated_document",
+   "enumerated": [
+    "artifact",
+    "artifact.effective_retention",
+    "artifact.producer",
+    "artifact.retrieval_action"
+   ],
+   "method": "GET",
+   "path": "/v1/resources/own-vault/generated-files/own_gen_dddddddddddddddddddddddddddddddd",
+   "query": [
+    "session_id"
+   ],
+   "reads": [
+    "artifact",
+    "artifact.artifact_id",
+    "artifact.created_at",
+    "artifact.creation_receipt_id",
+    "artifact.custody",
+    "artifact.deletion_receipt_id",
+    "artifact.display_label",
+    "artifact.effective_retention",
+    "artifact.effective_retention.expires_at",
+    "artifact.effective_retention.policy_snapshot_id",
+    "artifact.effective_retention.retention_class",
+    "artifact.kind",
+    "artifact.logical_output_id",
+    "artifact.mime_type",
+    "artifact.producer",
+    "artifact.producer.attempt_id",
+    "artifact.producer.call_id",
+    "artifact.producer.dispatch_id",
+    "artifact.producer.producer_class",
+    "artifact.producer.producer_id",
+    "artifact.producer.root_invocation_id",
+    "artifact.producer.session_id",
+    "artifact.retrieval_action",
+    "artifact.retrieval_action.relation",
+    "artifact.revision",
+    "artifact.state",
+    "artifact.supersedes_artifact_id",
+    "nonce",
+    "resource_id"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "own_generated_document",
+   "enumerated": [
+    "artifact",
+    "artifact.effective_retention",
+    "artifact.producer",
+    "artifact.retrieval_action"
+   ],
+   "method": "GET",
+   "path": "/v1/resources/own-vault/generated-files/own_gen_dddddddddddddddddddddddddddddddd",
+   "query": [
+    "session_id"
+   ],
+   "reads": [
+    "artifact",
+    "artifact.artifact_id",
+    "artifact.created_at",
+    "artifact.creation_receipt_id",
+    "artifact.custody",
+    "artifact.deletion_receipt_id",
+    "artifact.display_label",
+    "artifact.effective_retention",
+    "artifact.effective_retention.expires_at",
+    "artifact.effective_retention.policy_snapshot_id",
+    "artifact.effective_retention.retention_class",
+    "artifact.kind",
+    "artifact.logical_output_id",
+    "artifact.mime_type",
+    "artifact.producer",
+    "artifact.producer.attempt_id",
+    "artifact.producer.call_id",
+    "artifact.producer.dispatch_id",
+    "artifact.producer.producer_class",
+    "artifact.producer.producer_id",
+    "artifact.producer.root_invocation_id",
+    "artifact.producer.session_id",
+    "artifact.retrieval_action",
+    "artifact.retrieval_action.relation",
+    "artifact.revision",
+    "artifact.state",
+    "artifact.supersedes_artifact_id",
+    "nonce",
+    "resource_id"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "own_generated_document",
+   "enumerated": [
+    "artifact",
+    "artifact.effective_retention",
+    "artifact.producer",
+    "artifact.retrieval_action"
+   ],
+   "method": "GET",
+   "path": "/v1/resources/own-vault/generated-files/own_gen_dddddddddddddddddddddddddddddddd",
+   "query": [
+    "session_id"
+   ],
+   "reads": [
+    "artifact",
+    "artifact.artifact_id",
+    "artifact.created_at",
+    "artifact.creation_receipt_id",
+    "artifact.custody",
+    "artifact.deletion_receipt_id",
+    "artifact.display_label",
+    "artifact.effective_retention",
+    "artifact.effective_retention.expires_at",
+    "artifact.effective_retention.policy_snapshot_id",
+    "artifact.effective_retention.retention_class",
+    "artifact.kind",
+    "artifact.logical_output_id",
+    "artifact.mime_type",
+    "artifact.producer",
+    "artifact.producer.attempt_id",
+    "artifact.producer.call_id",
+    "artifact.producer.dispatch_id",
+    "artifact.producer.producer_class",
+    "artifact.producer.producer_id",
+    "artifact.producer.root_invocation_id",
+    "artifact.producer.session_id",
+    "artifact.retrieval_action",
+    "artifact.retrieval_action.relation",
+    "artifact.revision",
+    "artifact.state",
+    "artifact.supersedes_artifact_id",
+    "nonce",
+    "resource_id"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "own_generated_document",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/resources/own-vault/generated-files/capability",
+   "query": [],
+   "reads": [
+    "enabled"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "own_generated_document",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/resources/own-vault/location",
+   "query": [],
+   "reads": [
+    "location",
+    "organization_id",
+    "project_id"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
    "driver": "private_delete",
    "enumerated": [
     "$"
@@ -1601,6 +1968,101 @@
   },
   {
    "body": null,
+   "driver": "resources_in_own_vault",
+   "enumerated": [
+    "$"
+   ],
+   "method": "DELETE",
+   "path": "/v1/resources/resource-private-1",
+   "query": [
+    "include_pending"
+   ],
+   "reads": [
+    "pending",
+    "success"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "resources_in_own_vault",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/resources/own-vault/location",
+   "query": [],
+   "reads": [
+    "location",
+    "organization_id",
+    "project_id"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "resources_in_own_vault",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/resources/own-vault/location",
+   "query": [],
+   "reads": [
+    "location",
+    "organization_id",
+    "project_id"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "resources_in_own_vault",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/resources/own-vault/location",
+   "query": [],
+   "reads": [
+    "location",
+    "organization_id",
+    "project_id"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "resources_in_own_vault",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/resources/own-vault/location",
+   "query": [],
+   "reads": [
+    "location",
+    "organization_id",
+    "project_id"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "resources_in_own_vault",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/resources/resource-private-1",
+   "query": [],
+   "reads": [
+    "resource_id",
+    "scope",
+    "scope.organization_id",
+    "scope.project_id",
+    "status"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
    "driver": "resources_records",
    "enumerated": [
     "$",
@@ -1700,9 +2162,194 @@
    ],
    "method": "DELETE",
    "path": "/v1/resources/res_1",
+   "query": [
+    "include_pending"
+   ],
+   "reads": [
+    "pending",
+    "success"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "resources_records",
+   "enumerated": [],
+   "method": "GET",
+   "path": "/v1/resources/own-vault/location",
    "query": [],
    "reads": [
-    "success"
+    "location",
+    "organization_id",
+    "project_id"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "review_waiting_action",
+   "enumerated": [
+    "checkpoints[]",
+    "history[]",
+    "interrupt",
+    "interrupt.tool_call",
+    "interrupt.tool_call.arguments",
+    "interrupt.tool_call.lineage",
+    "interrupt.tool_call.spec_ref"
+   ],
+   "method": "GET",
+   "path": "/v1/threads/thr_1",
+   "query": [
+    "user_id"
+   ],
+   "reads": [
+    "active_branch_id",
+    "active_checkpoint_id",
+    "active_session_id",
+    "checkpoints",
+    "checkpoints[].branch_from_message_id",
+    "checkpoints[].branch_id",
+    "checkpoints[].checkpoint_id",
+    "checkpoints[].created_at",
+    "checkpoints[].message_count",
+    "checkpoints[].parent_checkpoint_id",
+    "checkpoints[].status",
+    "checkpoints[].updated_at",
+    "created_at",
+    "history",
+    "history[].artifact_refs",
+    "history[].attachments",
+    "history[].content",
+    "history[].message_id",
+    "history[].metadata",
+    "history[].redaction",
+    "history[].role",
+    "history[].ts",
+    "interrupt",
+    "interrupt.response_schema.enum",
+    "interrupt.tool_call.arguments",
+    "interrupt.tool_call.call_id",
+    "interrupt.tool_call.lineage",
+    "interrupt.tool_call.lineage.agent_id",
+    "interrupt.tool_call.lineage.invocation_id",
+    "interrupt.tool_call.lineage.message_id",
+    "interrupt.tool_call.lineage.parent_call_id",
+    "interrupt.tool_call.lineage.relation",
+    "interrupt.tool_call.lineage.root_call_id",
+    "interrupt.tool_call.lineage.session_id",
+    "interrupt.tool_call.retained_dependencies",
+    "interrupt.tool_call.spec_ref",
+    "interrupt.tool_call.spec_ref.namespace",
+    "interrupt.tool_call.spec_ref.tool_id",
+    "interrupt.tool_call.spec_ref.version",
+    "status",
+    "thread_id",
+    "updated_at"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "review_waiting_action",
+   "enumerated": [
+    "checkpoints[]",
+    "history[]",
+    "interrupt",
+    "interrupt.tool_call",
+    "interrupt.tool_call.arguments",
+    "interrupt.tool_call.lineage",
+    "interrupt.tool_call.spec_ref"
+   ],
+   "method": "GET",
+   "path": "/v1/threads/thr_1",
+   "query": [],
+   "reads": [
+    "active_branch_id",
+    "active_checkpoint_id",
+    "active_session_id",
+    "checkpoints",
+    "checkpoints[].branch_from_message_id",
+    "checkpoints[].branch_id",
+    "checkpoints[].checkpoint_id",
+    "checkpoints[].created_at",
+    "checkpoints[].message_count",
+    "checkpoints[].parent_checkpoint_id",
+    "checkpoints[].status",
+    "checkpoints[].updated_at",
+    "created_at",
+    "history",
+    "history[].artifact_refs",
+    "history[].attachments",
+    "history[].content",
+    "history[].message_id",
+    "history[].metadata",
+    "history[].redaction",
+    "history[].role",
+    "history[].ts",
+    "interrupt",
+    "interrupt.tool_call.arguments",
+    "interrupt.tool_call.call_id",
+    "interrupt.tool_call.lineage",
+    "interrupt.tool_call.lineage.agent_id",
+    "interrupt.tool_call.lineage.invocation_id",
+    "interrupt.tool_call.lineage.message_id",
+    "interrupt.tool_call.lineage.parent_call_id",
+    "interrupt.tool_call.lineage.relation",
+    "interrupt.tool_call.lineage.root_call_id",
+    "interrupt.tool_call.lineage.session_id",
+    "interrupt.tool_call.retained_dependencies",
+    "interrupt.tool_call.spec_ref",
+    "interrupt.tool_call.spec_ref.namespace",
+    "interrupt.tool_call.spec_ref.tool_id",
+    "interrupt.tool_call.spec_ref.version",
+    "status",
+    "thread_id",
+    "updated_at"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": null,
+   "driver": "review_waiting_action",
+   "enumerated": [
+    "checkpoints[]",
+    "history[]",
+    "interrupt"
+   ],
+   "method": "GET",
+   "path": "/v1/threads/thr_1",
+   "query": [],
+   "reads": [
+    "active_branch_id",
+    "active_checkpoint_id",
+    "active_session_id",
+    "checkpoints",
+    "checkpoints[].branch_from_message_id",
+    "checkpoints[].branch_id",
+    "checkpoints[].checkpoint_id",
+    "checkpoints[].created_at",
+    "checkpoints[].message_count",
+    "checkpoints[].parent_checkpoint_id",
+    "checkpoints[].status",
+    "checkpoints[].updated_at",
+    "created_at",
+    "history",
+    "history[].artifact_refs",
+    "history[].attachments",
+    "history[].content",
+    "history[].message_id",
+    "history[].metadata",
+    "history[].redaction",
+    "history[].role",
+    "history[].ts",
+    "interrupt",
+    "status",
+    "thread_id",
+    "updated_at"
    ],
    "response": "json",
    "status": 200
@@ -5078,6 +5725,31 @@
      "kind": "string",
      "value": "boolean"
     },
+    "preview_id": "string",
+    "responded_by": "string",
+    "surface": "string"
+   },
+   "driver": "review_waiting_action",
+   "enumerated": [
+    "$"
+   ],
+   "method": "POST",
+   "path": "/v1/threads/thr_1/interrupts/tool-approval-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/responses",
+   "query": [],
+   "reads": [
+    "session_id",
+    "stream_position",
+    "thread_id"
+   ],
+   "response": "json",
+   "status": 202
+  },
+  {
+   "body": {
+    "answer": {
+     "kind": "string",
+     "value": "boolean"
+    },
     "responded_by": "string",
     "surface": "string"
    },
@@ -5088,6 +5760,33 @@
    "method": "POST",
    "path": "/v1/threads/thr_1/interrupts/int_2/responses",
    "query": [],
+   "reads": [
+    "session_id",
+    "stream_position",
+    "thread_id"
+   ],
+   "response": "json",
+   "status": 202
+  },
+  {
+   "body": {
+    "answer": {
+     "kind": "string",
+     "value": "string"
+    },
+    "preview_id": "string",
+    "responded_by": "string",
+    "surface": "string"
+   },
+   "driver": "review_waiting_action",
+   "enumerated": [
+    "$"
+   ],
+   "method": "POST",
+   "path": "/v1/threads/thr_1/interrupts/tool-choice-00000000-0000-4000-8000-000000000001/responses",
+   "query": [
+    "user_id"
+   ],
    "reads": [
     "session_id",
     "stream_position",
@@ -13526,6 +14225,236 @@
   },
   {
    "body": {
+    "content_base64": "string",
+    "generated_file": {
+     "call_id": "string",
+     "kind": "string",
+     "mime_type": "string",
+     "nonce": "string",
+     "output_index": "integer",
+     "session_id": "string"
+    },
+    "media_type": "string",
+    "name": "string"
+   },
+   "driver": "own_generated_document",
+   "enumerated": [
+    "artifact",
+    "artifact.effective_retention",
+    "artifact.producer",
+    "artifact.retrieval_action"
+   ],
+   "method": "POST",
+   "path": "/v1/resources/own-vault/prepare",
+   "query": [],
+   "reads": [
+    "artifact",
+    "artifact.artifact_id",
+    "artifact.created_at",
+    "artifact.creation_receipt_id",
+    "artifact.custody",
+    "artifact.deletion_receipt_id",
+    "artifact.display_label",
+    "artifact.effective_retention",
+    "artifact.effective_retention.expires_at",
+    "artifact.effective_retention.policy_snapshot_id",
+    "artifact.effective_retention.retention_class",
+    "artifact.kind",
+    "artifact.logical_output_id",
+    "artifact.mime_type",
+    "artifact.producer",
+    "artifact.producer.attempt_id",
+    "artifact.producer.call_id",
+    "artifact.producer.dispatch_id",
+    "artifact.producer.producer_class",
+    "artifact.producer.producer_id",
+    "artifact.producer.root_invocation_id",
+    "artifact.producer.session_id",
+    "artifact.retrieval_action",
+    "artifact.retrieval_action.relation",
+    "artifact.revision",
+    "artifact.state",
+    "artifact.supersedes_artifact_id",
+    "content_base64",
+    "max_original_bytes",
+    "publication",
+    "resource_id"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "content_base64": "string",
+    "generated_file_id": "string",
+    "publication": "string",
+    "session_id": "string"
+   },
+   "driver": "own_generated_document",
+   "enumerated": [
+    "metadata.own_vault_generated_file",
+    "metadata.own_vault_generated_file.effective_retention",
+    "metadata.own_vault_generated_file.producer",
+    "metadata.own_vault_generated_file.retrieval_action"
+   ],
+   "method": "POST",
+   "path": "/v1/resources/own-vault/publish",
+   "query": [],
+   "reads": [
+    "metadata",
+    "metadata.own_vault_generated_file",
+    "metadata.own_vault_generated_file.artifact_id",
+    "metadata.own_vault_generated_file.created_at",
+    "metadata.own_vault_generated_file.creation_receipt_id",
+    "metadata.own_vault_generated_file.custody",
+    "metadata.own_vault_generated_file.deletion_receipt_id",
+    "metadata.own_vault_generated_file.display_label",
+    "metadata.own_vault_generated_file.effective_retention",
+    "metadata.own_vault_generated_file.effective_retention.expires_at",
+    "metadata.own_vault_generated_file.effective_retention.policy_snapshot_id",
+    "metadata.own_vault_generated_file.effective_retention.retention_class",
+    "metadata.own_vault_generated_file.kind",
+    "metadata.own_vault_generated_file.logical_output_id",
+    "metadata.own_vault_generated_file.mime_type",
+    "metadata.own_vault_generated_file.producer",
+    "metadata.own_vault_generated_file.producer.attempt_id",
+    "metadata.own_vault_generated_file.producer.call_id",
+    "metadata.own_vault_generated_file.producer.dispatch_id",
+    "metadata.own_vault_generated_file.producer.producer_class",
+    "metadata.own_vault_generated_file.producer.producer_id",
+    "metadata.own_vault_generated_file.producer.root_invocation_id",
+    "metadata.own_vault_generated_file.producer.session_id",
+    "metadata.own_vault_generated_file.retrieval_action",
+    "metadata.own_vault_generated_file.retrieval_action.relation",
+    "metadata.own_vault_generated_file.revision",
+    "metadata.own_vault_generated_file.state",
+    "metadata.own_vault_generated_file.supersedes_artifact_id",
+    "resource_id"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "content_base64": "string",
+    "generated_file_id": "string",
+    "publication": "string",
+    "session_id": "string"
+   },
+   "driver": "own_generated_document",
+   "enumerated": [
+    "metadata.own_vault_generated_file",
+    "metadata.own_vault_generated_file.effective_retention",
+    "metadata.own_vault_generated_file.producer",
+    "metadata.own_vault_generated_file.retrieval_action"
+   ],
+   "method": "POST",
+   "path": "/v1/resources/own-vault/publish",
+   "query": [],
+   "reads": [
+    "metadata",
+    "metadata.own_vault_generated_file",
+    "metadata.own_vault_generated_file.artifact_id",
+    "metadata.own_vault_generated_file.created_at",
+    "metadata.own_vault_generated_file.creation_receipt_id",
+    "metadata.own_vault_generated_file.custody",
+    "metadata.own_vault_generated_file.deletion_receipt_id",
+    "metadata.own_vault_generated_file.display_label",
+    "metadata.own_vault_generated_file.effective_retention",
+    "metadata.own_vault_generated_file.effective_retention.expires_at",
+    "metadata.own_vault_generated_file.effective_retention.policy_snapshot_id",
+    "metadata.own_vault_generated_file.effective_retention.retention_class",
+    "metadata.own_vault_generated_file.kind",
+    "metadata.own_vault_generated_file.logical_output_id",
+    "metadata.own_vault_generated_file.mime_type",
+    "metadata.own_vault_generated_file.producer",
+    "metadata.own_vault_generated_file.producer.attempt_id",
+    "metadata.own_vault_generated_file.producer.call_id",
+    "metadata.own_vault_generated_file.producer.dispatch_id",
+    "metadata.own_vault_generated_file.producer.producer_class",
+    "metadata.own_vault_generated_file.producer.producer_id",
+    "metadata.own_vault_generated_file.producer.root_invocation_id",
+    "metadata.own_vault_generated_file.producer.session_id",
+    "metadata.own_vault_generated_file.retrieval_action",
+    "metadata.own_vault_generated_file.retrieval_action.relation",
+    "metadata.own_vault_generated_file.revision",
+    "metadata.own_vault_generated_file.state",
+    "metadata.own_vault_generated_file.supersedes_artifact_id",
+    "resource_id"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "content_base64": "string",
+    "media_type": "string",
+    "name": "string"
+   },
+   "driver": "resources_in_own_vault",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/resources/own-vault/prepare",
+   "query": [],
+   "reads": [
+    "content_base64",
+    "existing",
+    "key_space",
+    "publication",
+    "resource_id",
+    "values_base64"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "content_base64": "string",
+    "publication": "string"
+   },
+   "driver": "resources_in_own_vault",
+   "enumerated": [
+    "$",
+    "scope"
+   ],
+   "method": "POST",
+   "path": "/v1/resources/own-vault/publish",
+   "query": [],
+   "reads": [
+    "binding_type",
+    "content_hash",
+    "created_at",
+    "deduplicated",
+    "description",
+    "failure_reason",
+    "markdown",
+    "media_type",
+    "memory_id",
+    "metadata",
+    "name",
+    "navigation_source",
+    "processing_status",
+    "resource_id",
+    "resource_thread_id",
+    "scope",
+    "scope.agent_id",
+    "scope.organization_id",
+    "scope.owner_user_id",
+    "scope.project_id",
+    "scope.shared",
+    "scope.sharing_scope",
+    "scope.swarm_id",
+    "size_bytes",
+    "status",
+    "structure",
+    "tags",
+    "updated_at"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
     "data": {
      "message": "string"
     },
@@ -14148,6 +15077,51 @@
     "processed_at",
     "started_at",
     "timer_id"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {
+    "expected_updated_at": "string"
+   },
+   "driver": "resources_records",
+   "enumerated": [
+    "$",
+    "scope"
+   ],
+   "method": "POST",
+   "path": "/v1/resources/res_1/process-again",
+   "query": [],
+   "reads": [
+    "binding_type",
+    "content_hash",
+    "created_at",
+    "deduplicated",
+    "description",
+    "failure_reason",
+    "markdown",
+    "media_type",
+    "memory_id",
+    "metadata",
+    "name",
+    "navigation_source",
+    "processing_status",
+    "resource_id",
+    "resource_thread_id",
+    "scope",
+    "scope.agent_id",
+    "scope.organization_id",
+    "scope.owner_user_id",
+    "scope.project_id",
+    "scope.shared",
+    "scope.sharing_scope",
+    "scope.swarm_id",
+    "size_bytes",
+    "status",
+    "structure",
+    "tags",
+    "updated_at"
    ],
    "response": "json",
    "status": 200
@@ -15399,6 +16373,62 @@
    ],
    "response": "json",
    "status": 200
+  },
+  {
+   "body": {},
+   "driver": "review_waiting_action",
+   "enumerated": [
+    "$",
+    "arguments"
+   ],
+   "method": "POST",
+   "path": "/v1/threads/thr_1/interrupts/tool-approval-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/review",
+   "query": [],
+   "reads": [
+    "approval_choice",
+    "arguments",
+    "call_id",
+    "preview_id",
+    "tool_name",
+    "wait_id"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {},
+   "driver": "review_waiting_action",
+   "enumerated": [
+    "$",
+    "arguments"
+   ],
+   "method": "POST",
+   "path": "/v1/threads/thr_1/interrupts/tool-choice-00000000-0000-4000-8000-000000000001/review",
+   "query": [
+    "user_id"
+   ],
+   "reads": [
+    "approval_choice",
+    "arguments",
+    "arguments.decision",
+    "call_id",
+    "preview_id",
+    "tool_name",
+    "wait_id"
+   ],
+   "response": "json",
+   "status": 200
+  },
+  {
+   "body": {},
+   "driver": "review_waiting_action",
+   "enumerated": [],
+   "method": "POST",
+   "path": "/v1/threads/thr_1/interrupts/tool-argument-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/cancel",
+   "query": [],
+   "reads": [],
+   "response": "empty",
+   "status": 204
   },
   {
    "body": {},

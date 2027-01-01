@@ -74,6 +74,8 @@ def test_agent_resources_register_once_and_bind_before_invocation() -> None:
     bind_posts: list[dict[str, object]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == '/v1/resources/own-vault/location':
+            return httpx.Response(HTTPStatus.NOT_FOUND, json={'detail': 'not found'})
         body = _json_body(request)
         if request.url.path == '/v1/resources':
             assert body is not None
@@ -150,6 +152,8 @@ def test_agent_file_resource_uploads_exact_bytes(tmp_path: Path) -> None:
     resource_posts: list[dict[str, object]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == '/v1/resources/own-vault/location':
+            return httpx.Response(HTTPStatus.NOT_FOUND, json={'detail': 'not found'})
         body = _json_body(request)
         if request.url.path == '/v1/resources':
             assert body is not None
@@ -193,6 +197,8 @@ def test_swarm_registers_member_resources_before_invocation() -> None:
     paths: list[str] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == '/v1/resources/own-vault/location':
+            return httpx.Response(HTTPStatus.NOT_FOUND, json={'detail': 'not found'})
         paths.append(request.url.path)
         if request.url.path == '/v1/resources':
             return httpx.Response(HTTPStatus.OK, json=_resource_response())

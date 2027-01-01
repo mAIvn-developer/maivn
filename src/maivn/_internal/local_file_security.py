@@ -6,13 +6,16 @@ import ctypes
 import os
 import re
 import stat
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
     from pathlib import Path
     from typing import BinaryIO
 
 _REPARSE_POINT = 0x400
+_OWNER = 0x1
 _OWNER_DACL = 0x5
 _PROTECTED_DACL = 0x80000004
 
@@ -98,19 +101,35 @@ def _windows_directory(path: Path, *, create: bool) -> None:
     if create:
         _set_windows_private(path, sid)
     descriptor = _windows_descriptor(path)
+    account = _windows_account(sid)
     entries = re.findall(r'\(([^()]*)\)', descriptor)
     if (
-        not descriptor.startswith(f'O:{sid}')
+        not descriptor.startswith(f'O:{account}')
         or 'D:P' not in descriptor
         or len(entries) != 1
         or not entries[0].startswith('A;')
-        or not entries[0].endswith(f';;;{sid}')
+        or not entries[0].endswith(f';;;{account}')
     ):
         message = 'watcher state directory must allow access only to its current user owner'
         raise ValueError(message)
 
 
+def _windows_account(sid: str) -> str:
+    """Name an account as Windows writes it in a descriptor: LA for the built-in administrator."""
+    with _parsed_descriptor(f'O:{sid}') as descriptor:
+        return _descriptor_text(descriptor, _OWNER).removeprefix('O:')
+
+
 def _set_windows_private(path: Path, sid: str) -> None:
+    advapi = ctypes.WinDLL('advapi32', use_last_error=True)
+    advapi.SetFileSecurityW.argtypes = [ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_void_p]
+    with _parsed_descriptor(f'O:{sid}D:P(A;OICI;FA;;;{sid})') as descriptor:
+        if not advapi.SetFileSecurityW(str(path), _PROTECTED_DACL | _OWNER, descriptor):
+            raise ctypes.WinError()
+
+
+@contextmanager
+def _parsed_descriptor(text: str) -> Generator[ctypes.c_void_p]:
     advapi = ctypes.WinDLL('advapi32', use_last_error=True)
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     descriptor = ctypes.c_void_p()
@@ -121,13 +140,11 @@ def _set_windows_private(path: Path, sid: str) -> None:
         ctypes.c_void_p,
     ]
     if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-        f'O:{sid}D:P(A;OICI;FA;;;{sid})', 1, ctypes.byref(descriptor), None
+        text, 1, ctypes.byref(descriptor), None
     ):
         raise ctypes.WinError()
     try:
-        advapi.SetFileSecurityW.argtypes = [ctypes.c_wchar_p, ctypes.c_ulong, ctypes.c_void_p]
-        if not advapi.SetFileSecurityW(str(path), _PROTECTED_DACL | 1, descriptor):
-            raise ctypes.WinError()
+        yield descriptor
     finally:
         kernel.LocalFree.argtypes = [ctypes.c_void_p]
         kernel.LocalFree(descriptor)
@@ -135,7 +152,6 @@ def _set_windows_private(path: Path, sid: str) -> None:
 
 def _windows_descriptor(path: Path) -> str:
     advapi = ctypes.WinDLL('advapi32', use_last_error=True)
-    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     size = ctypes.c_ulong()
     advapi.GetFileSecurityW.argtypes = [
         ctypes.c_wchar_p,
@@ -148,6 +164,12 @@ def _windows_descriptor(path: Path) -> str:
     buffer = ctypes.create_string_buffer(size.value)
     if not advapi.GetFileSecurityW(str(path), _OWNER_DACL, buffer, size, ctypes.byref(size)):
         raise ctypes.WinError()
+    return _descriptor_text(buffer, _OWNER_DACL)
+
+
+def _descriptor_text(descriptor: ctypes.c_void_p | ctypes.Array[ctypes.c_char], parts: int) -> str:
+    advapi = ctypes.WinDLL('advapi32', use_last_error=True)
+    kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     text = ctypes.c_wchar_p()
     advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
         ctypes.c_void_p,
@@ -157,7 +179,7 @@ def _windows_descriptor(path: Path) -> str:
         ctypes.c_void_p,
     ]
     if not advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(
-        buffer, 1, _OWNER_DACL, ctypes.byref(text), None
+        descriptor, 1, parts, ctypes.byref(text), None
     ):
         raise ctypes.WinError()
     try:

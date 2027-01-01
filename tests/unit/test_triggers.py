@@ -660,20 +660,7 @@ def test_declarations_keep_their_order_and_inherit_the_owner_target() -> None:
     assert second.declaration()['scenario_id'] is not None
 
 
-@pytest.mark.parametrize('saved_output', [False, True])
-@pytest.mark.parametrize('explicit_target', [False, True])
-def test_declaration_payload_is_exactly_what_registration_puts_on_the_wire(
-    *,
-    saved_output: bool,
-    explicit_target: bool,
-) -> None:
-    """One writer for the registration body: what is declared is what is posted.
-
-    The create body and ``declaration_payload`` were built by two separate
-    pieces of code that happened to agree; nothing stopped them drifting. This
-    pins them to the same object, so a field added to one can never go missing
-    from the other.
-    """
+def _capture_registration() -> tuple[Client, list[dict[str, object]]]:
     posted: list[dict[str, object]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -698,6 +685,189 @@ def test_declaration_payload_is_exactly_what_registration_puts_on_the_wire(
         ),
         transport=httpx.MockTransport(handler),
     )
+    return client, posted
+
+
+_ROLLOUT_SOURCES: dict[
+    str, tuple[Callable[[Agent], TriggerInvocationBuilder], dict[str, object]]
+] = {
+    'chained': (
+        lambda agent: agent.on_event('session.completed', origin_trigger_id='origin'),
+        {
+            'kind': 'chained_event',
+            'phase': 'phase_3',
+            'event_type': 'session.completed',
+            'origin_trigger_id': 'origin',
+        },
+    ),
+    'memory': (
+        lambda agent: agent.on_memory_change('skill', operation='inserted'),
+        {
+            'kind': 'memory_event',
+            'phase': 'phase_3',
+            'record_kind': 'skill',
+            'operation': 'inserted',
+        },
+    ),
+    'storage': (
+        lambda agent: agent.on_storage('source', operation='inserted'),
+        {
+            'kind': 'storage_event',
+            'phase': 'phase_3',
+            'bucket': 'memory-resources',
+            'object_kind': 'source',
+            'operation': 'inserted',
+        },
+    ),
+    'conversation': (
+        lambda agent: agent.on_reply(),
+        {
+            'kind': 'reply_conversation',
+            'phase': 'phase_4',
+        },
+    ),
+    'sla': (
+        lambda agent: agent.on_sla('received', fire_when='condition_met', deadline_seconds=120),
+        {
+            'kind': 'sla_timer',
+            'phase': 'phase_4',
+            'condition': 'received',
+            'fire_when': 'condition_met',
+            'deadline_seconds': 120,
+        },
+    ),
+    'external': (
+        lambda agent: agent.on_connection('link', event_type='order.created'),
+        {
+            'kind': 'external_connection_event',
+            'phase': 'phase_2',
+            'connection_id': 'link',
+            'event_type': 'order.created',
+        },
+    ),
+    'email': (
+        lambda agent: agent.on_email('link', sender_allowlist=('alerts@example.org',)),
+        {
+            'kind': 'email_to_invoke',
+            'phase': 'phase_2',
+            'connection_id': 'link',
+            'sender_allowlist': ['alerts@example.org'],
+        },
+    ),
+    'fire_tool': (
+        lambda agent: agent.on_tool_fire(),
+        {
+            'kind': 'fire_trigger_tool',
+            'phase': 'phase_4',
+        },
+    ),
+    'missing_event': (
+        lambda agent: agent.on_missing_event('received', deadline_seconds=120),
+        {
+            'kind': 'sla_timer',
+            'phase': 'phase_4',
+            'condition': 'received',
+            'fire_when': 'condition_missing',
+            'deadline_seconds': 120,
+        },
+    ),
+    'handoff': (
+        lambda agent: agent.on_handoff('origin'),
+        {
+            'kind': 'chained_event',
+            'phase': 'phase_3',
+            'origin_trigger_id': 'origin',
+            'event_type': 'session.completed',
+        },
+    ),
+    'approval': (
+        lambda agent: agent.on_approval('link'),
+        {
+            'kind': 'external_connection_event',
+            'phase': 'phase_2',
+            'connection_id': 'link',
+            'event_type': 'approval.decided',
+        },
+    ),
+    'external_file': (
+        lambda agent: agent.on_external_file('link'),
+        {
+            'kind': 'external_connection_event',
+            'phase': 'phase_2',
+            'connection_id': 'link',
+            'event_type': 'storage.changed',
+        },
+    ),
+    'calendar': (
+        lambda agent: agent.on_calendar_event('link'),
+        {
+            'kind': 'external_connection_event',
+            'phase': 'phase_2',
+            'connection_id': 'link',
+            'event_type': 'calendar.changed',
+        },
+    ),
+    'feed': (
+        lambda agent: agent.on_feed_change('link'),
+        {
+            'kind': 'external_connection_event',
+            'phase': 'phase_2',
+            'connection_id': 'link',
+            'event_type': 'feed.changed',
+        },
+    ),
+    'tickets': (
+        lambda agent: agent.on_ticket('link'),
+        {
+            'kind': 'external_connection_event',
+            'phase': 'phase_2',
+            'connection_id': 'link',
+            'event_type': 'ticket.changed',
+        },
+    ),
+    'queue': (
+        lambda agent: agent.on_queue_message('link'),
+        {
+            'kind': 'external_connection_event',
+            'phase': 'phase_2',
+            'connection_id': 'link',
+            'event_type': 'queue.message',
+        },
+    ),
+}
+
+
+@pytest.mark.parametrize('choice', list(_ROLLOUT_SOURCES))
+def test_source_registration_is_scoped_and_exact(choice: str) -> None:
+    """Each named preset must register its own selector once, using a mock transport."""
+    client, posted = _capture_registration()
+    agent = Agent(name='triage', client=client)
+    build, expected = _ROLLOUT_SOURCES[choice]
+    builder = build(agent).key('source-check')
+    prompt = 'Summarize the event.'
+    declared = builder.declaration_payload(prompt)
+    _ = builder.invoke(prompt)
+
+    assert posted == [declared]
+    assert posted[0]['trigger_source'] == expected
+    assert posted[0]['agent'] == {'agent_id': 'triage', 'version': 1}
+
+
+@pytest.mark.parametrize('saved_output', [False, True])
+@pytest.mark.parametrize('explicit_target', [False, True])
+def test_declaration_payload_is_exactly_what_registration_puts_on_the_wire(
+    *,
+    saved_output: bool,
+    explicit_target: bool,
+) -> None:
+    """One writer for the registration body: what is declared is what is posted.
+
+    The create body and ``declaration_payload`` were built by two separate
+    pieces of code that happened to agree; nothing stopped them drifting. This
+    pins them to the same object, so a field added to one can never go missing
+    from the other.
+    """
+    client, posted = _capture_registration()
     agent = Agent(name='triage', client=client)
     builder = (
         agent.on_manual()

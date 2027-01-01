@@ -15,6 +15,7 @@ from typing import Any
 from maivn_contracts.artifacts import OrdinaryArtifactRef
 
 from maivn import (
+    LocalVaultConfig,
     ResourcePatch,
     ResourceScopeRequest,
     ResourceUploadOptions,
@@ -25,6 +26,12 @@ from maivn import (
 )
 from tests.contract.api_calls.recording import FakeApi, Reply
 
+OWN_VAULT: dict[str, Any] = {
+    'project_id': 'prj_1',
+    'organization_id': 'org_1',
+    'custody_mode': 'managed',
+    'location': 'own_vault',
+}
 DOCX_MIME = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
 ARTIFACT_BYTES = b'PK\x03\x04artifact-bytes'
 ARTIFACT_SHA = hashlib.sha256(ARTIFACT_BYTES).hexdigest()
@@ -212,11 +219,15 @@ async def artifacts_bytes(api: FakeApi) -> None:
 async def resources_records(api: FakeApi) -> None:
     """Upload, list, read, patch, delete, bind, restore and rebind resources."""
     api.answer('GET', '/v1/resources', Reply(json={'items': [RESOURCE]}))
+    api.answer(
+        'GET', '/v1/resources/own-vault/location', Reply(json={**OWN_VAULT, 'location': None})
+    )
     api.answer('POST', '/v1/resources', Reply(status=201, json=RESOURCE))
     api.answer('GET', '/v1/resources/res_1', Reply(json=RESOURCE))
     api.answer('PATCH', '/v1/resources/res_1', Reply(json=RESOURCE))
     api.answer('DELETE', '/v1/resources/res_1', Reply(json={'success': True}))
     api.answer('POST', '/v1/resources/res_1/bind', Reply(json=RESOURCE))
+    api.answer('POST', '/v1/resources/res_1/process-again', Reply(json=RESOURCE))
     api.answer('POST', '/v1/resources/res_1/restore', Reply(json=RESOURCE))
     api.answer('POST', '/v1/resources/res_1/rebind', Reply(json=RESOURCE))
     resources = api.client().resources
@@ -250,7 +261,46 @@ async def resources_records(api: FakeApi) -> None:
     await resources.adelete('res_1')
     await resources.abind('res_1', binding_type='agent', target_id='agt_1')
     await resources.arestore('res_1')
-    await resources.arebind('res_1')
+    current = await resources.arebind('res_1')
+    await resources.areprocess(current.resource_id, expected_updated_at=current.updated_at)
+
+
+async def resources_in_own_vault(api: FakeApi) -> None:
+    """Upload, open and delete a document whose original the customer keeps."""
+    api.answer('GET', '/v1/resources/own-vault/location', Reply(json=OWN_VAULT))
+    api.answer(
+        'POST',
+        '/v1/resources/own-vault/prepare',
+        Reply(
+            json={
+                'resource_id': 'resource-private-1',
+                'key_space': 'doc0123456789abcdef',
+                'media_type': 'text/plain',
+                'content_base64': 'aGVsbG8=',
+                'values_base64': 'e30=',
+                'publication': 'signed',
+                'existing': None,
+            }
+        ),
+    )
+    original = {
+        **RESOURCE,
+        'resource_id': 'resource-private-1',
+        'scope': {**RESOURCE['scope'], 'organization_id': 'org_1'},
+    }
+    api.answer('POST', '/v1/resources/own-vault/publish', Reply(json=original))
+    api.answer('GET', '/v1/resources/resource-private-1', Reply(json=original))
+    api.answer('DELETE', '/v1/resources/resource-private-1', Reply(json={'success': True}))
+    with tempfile.TemporaryDirectory() as directory:
+        vault = LocalVaultConfig(directory, lambda: b'k' * 32)
+        # A new client for each step, because each client asks only once where documents go.
+        await api.client(local_vault=vault).resources.aupload(
+            b'hello world!', media_type='text/plain', name='Handbook'
+        )
+        await api.client(local_vault=vault).resources.aopen_original('resource-private-1')
+        reader = api.client(local_vault=vault)._own_vault  # noqa: SLF001 # pyright: ignore[reportPrivateUsage]
+        assert await reader.values('doc0123456789abcdef', user=None) == {}
+        await api.client(local_vault=vault).resources.adelete('resource-private-1')
 
 
 async def skills_records(api: FakeApi) -> None:
@@ -332,6 +382,7 @@ DRIVERS = (
     artifacts_metadata,
     artifacts_bytes,
     resources_records,
+    resources_in_own_vault,
     skills_records,
     skill_sets_records,
     skills_register_tree,

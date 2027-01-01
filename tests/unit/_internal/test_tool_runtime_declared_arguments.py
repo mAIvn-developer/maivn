@@ -1,15 +1,18 @@
-# pyright: reportPrivateUsage=false
-"""Whether a tool declares arguments decides if a stripped approval can be rebound."""
+"""Only a literal no-input action may use the old approval message."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
 import pytest
+from maivn_contracts.tools import ToolCall
 from pydantic import BaseModel
 
 from maivn._internal.models import ToolMetadata
-from maivn._internal.tool_runtime import _declares_model_arguments
+from maivn._internal.tool_runtime import LocalToolRuntime
+from tests.unit._internal.test_runtime_tool_runtime_characterization import (
+    _start,  # pyright: ignore[reportPrivateUsage]
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -23,7 +26,11 @@ class _Refund(BaseModel):
     amount: int
 
 
-def _no_arguments(*args: object, **kwargs: object) -> None:
+def _no_arguments() -> None:
+    pass
+
+
+def _variable(*args: object, **kwargs: object) -> None:
     del args, kwargs
 
 
@@ -38,27 +45,30 @@ class _UnreadableSignature:
         return None
 
 
-def _tool(
-    target: Callable[..., object] | type[BaseModel], schema: dict[str, object]
-) -> ToolMetadata:
-    return ToolMetadata(name='refund', target=target, input_schema=schema)
-
-
 @pytest.mark.parametrize(
-    ('target', 'schema', 'declares'),
+    ('target', 'schema', 'allowed'),
     [
-        (_no_arguments, {'type': 'object', 'properties': {'amount': {'type': 'integer'}}}, True),
+        (_no_arguments, {'type': 'object', 'properties': {'amount': {'type': 'integer'}}}, False),
         (_Empty, {'type': 'object', 'properties': {}}, False),
-        (_Refund, {'type': 'object'}, True),
-        (_no_arguments, {'type': 'object'}, False),
-        (_one_argument, {'type': 'object'}, True),
+        (_Refund, {'type': 'object'}, False),
+        (_variable, {'type': 'object'}, False),
+        (_one_argument, {'type': 'object'}, False),
         (_UnreadableSignature(), {'type': 'object'}, False),
+        (_no_arguments, {'type': 'object', 'properties': {}}, True),
     ],
 )
-def test_declared_arguments_come_from_schema_model_fields_or_signature(
+def test_only_a_literal_no_input_call_can_accept_legacy_consent(
     target: Callable[..., object] | type[BaseModel],
     schema: dict[str, object],
-    declares: bool,  # noqa: FBT001 - pytest parameter.
+    allowed: bool,  # noqa: FBT001 - pytest parameter.
 ) -> None:
-    """Schema properties win; then model fields; then named, non-variadic parameters."""
-    assert _declares_model_arguments(_tool(target, schema)) is declares
+    """Reject a declared input, a constructor or a signature that could conceal an input."""
+    tool = ToolMetadata(
+        name='refund',
+        target=target,
+        input_schema=schema,
+        metadata={'approval_policy': 'ask'},
+    )
+    runtime = LocalToolRuntime([tool], private_data=None)
+    call = ToolCall.model_validate(_start('refund', {}).payload['tool_call'])
+    assert bool(runtime.record_tool_approval(call)) is allowed

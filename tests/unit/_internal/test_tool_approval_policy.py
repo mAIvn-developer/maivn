@@ -31,9 +31,10 @@ class _Http:
         self.answers: list[object] = []
 
     async def post_run_start(
-        self, _path: str, payload: Mapping[str, Mapping[str, object]]
+        self, _path: str, payload: Mapping[str, Mapping[str, object]], *, saved_answer: bool = False
     ) -> dict[str, object]:
         """Record one posted answer the way the platform receives it."""
+        assert saved_answer is False
         if self.failures:
             self.failures -= 1
             message = 'concurrent job limit'

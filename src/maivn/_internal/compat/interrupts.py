@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final, TypeAlias, cast
 
@@ -107,9 +109,61 @@ def is_agent_generated_prompt(prompt: str) -> bool:
     return prompt is AgentGenerated
 
 
-def default_terminal_interrupt(prompt: str) -> str:
-    """Collect interrupt input from the current terminal."""
+def _accepted_keywords(
+    handler: Callable[..., object], context: Mapping[str, object]
+) -> dict[str, object]:
+    """Return the ``context`` entries ``handler`` can take as keywords."""
+    if not context:
+        return {}
+    try:
+        parameters = inspect.signature(handler).parameters.values()
+    except (TypeError, ValueError):
+        return {}
+    if any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters):
+        return dict(context)
+    named = {
+        parameter.name
+        for parameter in parameters
+        if parameter.kind
+        in {inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY}
+    }
+    return {key: value for key, value in context.items() if key in named}
+
+
+async def call_input_handler(
+    handler: Callable[..., object],
+    prompt: str,
+    context: Mapping[str, object],
+    *,
+    review: bool = False,
+) -> object:
+    """Send only supported arguments, requiring a complete preview for an approval."""
+    extra = _accepted_keywords(handler, context)
+    if review:
+        if 'arguments' not in extra:
+            return None
+        inspect.signature(handler).bind(prompt, **extra)
+    result = await asyncio.to_thread(handler, prompt, **extra)
+    if inspect.isawaitable(result):
+        return await cast('Awaitable[object]', result)
+    return result
+
+
+def default_terminal_interrupt(
+    prompt: str,
+    *,
+    arguments: Mapping[str, object] | None = None,
+    tool_name: str | None = None,
+) -> str:
+    """Display a completed action when present, then collect terminal input."""
     terminal_prompt = f'{prompt} ' if prompt and not prompt[-1:].isspace() else prompt
+    if arguments is not None:
+        rows = [tool_name or 'Action']
+        rows.extend(
+            f'{key}: {json.dumps(value, ensure_ascii=False, allow_nan=False)}'
+            for key, value in arguments.items()
+        )
+        terminal_prompt = '\n'.join([*rows, terminal_prompt])
     return input(terminal_prompt).removeprefix('\ufeff')
 
 

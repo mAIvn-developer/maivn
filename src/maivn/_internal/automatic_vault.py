@@ -62,7 +62,13 @@ def _native() -> Any:
     return import_module('private_data_vault')
 
 
-def _requires_open(native: Any, scope: str | None = None, *, path: str | None) -> bool:
+def native_vault() -> Any:
+    """Return the compiled vault module, loaded only when it is needed."""
+    return _native()
+
+
+def requires_open(native: Any, scope: str | None = None, *, path: str | None) -> bool:
+    """Say whether storage was made here before, without asking for a key."""
     # Older wheels cannot distinguish leftover setup from established storage.
     probe = getattr(native, 'default_requires_open', native.default_exists)
     return bool(probe(scope, path=path))
@@ -94,7 +100,7 @@ class AutomaticVault:
         path = None if directory is None else str(directory)
         try:
             native = _native().LocalVault
-            if not has_values and not await run_file_io(_requires_open, native, path=path):
+            if not has_values and not await run_file_io(requires_open, native, path=path):
                 return None
         except Exception:  # noqa: BLE001 - native errors are kept outside the public exception.
             native = None
@@ -104,7 +110,7 @@ class AutomaticVault:
             self._config = local_vault_from_environment()
         scope = await self._verified_scope()
         try:
-            if not has_values and not await run_file_io(_requires_open, native, scope, path=path):
+            if not has_values and not await run_file_io(requires_open, native, scope, path=path):
                 return None
             vault = await run_file_io(self._open, native, scope, path)
             store = EncryptedFilePrivateDataStore.from_native(vault)
@@ -182,16 +188,22 @@ class AutomaticVault:
         raise VaultSetupError(_SETUP_HELP) from None
 
     def _open(self, native: Any, scope: str, path: str | None) -> Any:
-        secret = None
-        if self._config is not None and self._config.key_provider is not None:
-            secret = self._config.key_provider()
-            if type(secret) is not bytes or len(secret) != _KEY_BYTES:
-                message = 'The vault key provider must return 32 secret bytes.'
-                raise ValueError(message)
-        return native.open_default(scope, path=path, secret=secret)
+        return native.open_default(scope, path=path, secret=vault_secret(self._config))
 
 
-def _scope(base_url: str, identity: dict[str, Any]) -> str:
+def vault_secret(config: LocalVaultConfig | None) -> bytes | None:
+    """Ask for the caller's own key, or return None when the system keeps one."""
+    if config is None or config.key_provider is None:
+        return None
+    secret = config.key_provider()
+    if type(secret) is not bytes or len(secret) != _KEY_BYTES:
+        message = 'The vault key provider must return 32 secret bytes.'
+        raise ValueError(message)
+    return secret
+
+
+def normalized_origin(base_url: str) -> str:
+    """Return one spelling for each API address, refusing one that carries credentials."""
     origin = urlsplit(base_url)
     if (
         origin.username is not None
@@ -209,7 +221,11 @@ def _scope(base_url: str, identity: dict[str, Any]) -> str:
         authority = '[' + authority + ']'
     if origin.port and (origin.scheme, origin.port) not in {('https', 443), ('http', 80)}:
         authority += ':' + str(origin.port)
-    normalized = urlunsplit((origin.scheme, authority, origin.path.rstrip('/'), '', ''))
+    return urlunsplit((origin.scheme, authority, origin.path.rstrip('/'), '', ''))
+
+
+def _scope(base_url: str, identity: dict[str, Any]) -> str:
+    normalized = normalized_origin(base_url)
     ids = [str(UUID(cast('str', identity[name]))) for name in ('user_id', 'org_id', 'project_id')]
     payload = json.dumps(['maivn-local-vault-v1', normalized, *ids], separators=(',', ':'))
     return hashlib.sha256(payload.encode()).hexdigest()

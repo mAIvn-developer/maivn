@@ -86,6 +86,9 @@ class _Server:
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         body = cast('JsonObject', json.loads(request.content)) if request.content else None
+        if request.url.path == '/v1/resources/own-vault/location':
+            # An older platform: only the usual upload, so nothing else to observe here.
+            return httpx.Response(HTTPStatus.NOT_FOUND, json={'detail': 'not found'})
         self.calls.append((request.url.path, body))
         if request.url.path == '/v1/resources':
             if self._upload_status != HTTPStatus.OK:

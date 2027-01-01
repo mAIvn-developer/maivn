@@ -10,8 +10,11 @@ from typing import TYPE_CHECKING, Literal, NoReturn, TypeAlias, cast, get_args, 
 from uuid import uuid4
 
 from maivn_contracts.runtime.customer_scope import memory_owner_user_id
+from maivn_contracts.tools.review_scope import review_surface
 from pydantic import BaseModel, TypeAdapter
 
+from maivn._internal.approval_groups import validate_groups
+from maivn._internal.approval_spending import read_limit
 from maivn._internal.compat._tool_schemas import SCHEMA_FALLBACK_ERRORS
 from maivn._internal.compat.decorators import (
     ARGUMENT_PRODUCER_REQUIREMENTS_ATTR,
@@ -29,11 +32,15 @@ from maivn._internal.compat.decorators import (
 from maivn._internal.compat.options import SystemToolsConfig
 from maivn._internal.config import DEFAULT_TOOL_EXECUTION_TIMEOUT
 from maivn._internal.errors import ConfigurationError
+from maivn._internal.live_choice import approval_question, marked_choice
+from maivn._internal.local_action_review import accepts_review, optional_agent_argument
 from maivn._internal.models import ModelDirective
 from maivn._internal.tool_authority import registration_safety_labels
 from maivn.messages import to_contract_messages
 
 if TYPE_CHECKING:
+    from maivn_contracts.tools.authorization import ToolSafetyLabels
+
     from maivn._internal.models import JsonObject, RunOptions, ToolMetadata
     from maivn.messages import SdkMessagesInput
 
@@ -53,7 +60,9 @@ THREAD_MESSAGES_PATH = '/v1/threads/{thread_id}/messages'
 THREAD_TIME_TRAVEL_PATH = '/v1/threads/{thread_id}/time-travel'
 THREAD_EVENTS_PATH = '/v1/threads/{thread_id}/events'
 THREAD_APPROVALS_PATH = '/v1/threads/{thread_id}/approvals/{interrupt_id}'
+THREAD_INTERRUPT_CANCEL_PATH = '/v1/threads/{thread_id}/interrupts/{interrupt_id}/cancel'
 THREAD_INTERRUPT_RESPONSES_PATH = '/v1/threads/{thread_id}/interrupts/{interrupt_id}/responses'
+THREAD_INTERRUPT_REVIEW_PATH = '/v1/threads/{thread_id}/interrupts/{interrupt_id}/review'
 THREAD_STATE_PATH = '/v1/threads/{thread_id}'
 SKILLS_PATH = '/v1/skills'
 SKILL_PATH = '/v1/skills/{skill_id}'
@@ -71,7 +80,14 @@ MEMORY_INSIGHT_PATH = '/v1/memory/insights/{memory_id}'
 MEMORY_INSIGHT_PROMOTE_PATH = '/v1/memory/insights/{memory_id}/promote'
 RESOURCES_PATH = '/v1/resources'
 RESOURCE_PATH = '/v1/resources/{resource_id}'
+OWN_GENERATED_BY_SLOT_PATH = '/v1/resources/own-vault/generated-files/by-slot'
+OWN_GENERATED_CAPABILITY_PATH = '/v1/resources/own-vault/generated-files/capability'
+OWN_GENERATED_FILE_PATH = '/v1/resources/own-vault/generated-files/{artifact_id}'
+OWN_VAULT_LOCATION_PATH = '/v1/resources/own-vault/location'
+OWN_VAULT_PREPARE_PATH = '/v1/resources/own-vault/prepare'
+OWN_VAULT_PUBLISH_PATH = '/v1/resources/own-vault/publish'
 RESOURCE_BIND_PATH = '/v1/resources/{resource_id}/bind'
+RESOURCE_REPROCESS_PATH = '/v1/resources/{resource_id}/process-again'
 RESOURCE_RESTORE_PATH = '/v1/resources/{resource_id}/restore'
 RESOURCE_REBIND_PATH = '/v1/resources/{resource_id}/rebind'
 DEFAULT_USER_ID = 'sdk-user'
@@ -231,34 +247,12 @@ def _agent_delegation(
                     # The declaring tool's own schema is the authority on
                     # optionality; the server presents optional edges as a
                     # model-visible toggle instead of always delegating.
-                    'optional': _dependency_arg_is_optional(tool, dependency.arg_name),
+                    'optional': optional_agent_argument(tool, dependency.arg_name),
                 },
             )
     if not edges:
         return {}
     return {'agents': list(agents.values()), 'agent_tool_dependencies': edges}
-
-
-def _dependency_arg_is_optional(tool: ToolMetadata, arg_name: str) -> bool:
-    """Report whether the tool's own definition gives the dependency arg a default.
-
-    The dependency argument is stripped from the model-facing input schema, so
-    the schema cannot answer this - the authority is the declaring callable or
-    model. A BaseModel field with a default, or a function parameter with a
-    default, is optional; anything else is a required dependency that always
-    delegates. When the target cannot be introspected, required is the safe
-    default: it preserves the always-delegate behavior.
-    """
-    target = tool.target
-    if isinstance(target, type) and issubclass(target, BaseModel):
-        field = target.model_fields.get(arg_name)
-        return field is not None and not field.is_required()
-    callable_target = cast('Callable[..., object]', target)
-    try:
-        parameter = signature(callable_target).parameters.get(arg_name)
-    except (TypeError, ValueError):
-        return False
-    return parameter is not None and parameter.default is not Parameter.empty
 
 
 def _agent_dependencies(tool: ToolMetadata) -> list[AgentDependency]:
@@ -385,6 +379,10 @@ def _register_tool(collected: dict[str, ToolMetadata], tool: ToolMetadata) -> No
         current = registration_safety_labels(tool.metadata)
         if (previous.approval_policy is not None or current.approval_policy is not None) and (
             previous != current
+            or existing.metadata.get('approval_limit') != tool.metadata.get('approval_limit')
+            or existing.metadata.get('approval_group') != tool.metadata.get('approval_group')
+            or existing.metadata.get('approval_group_handler')
+            is not tool.metadata.get('approval_group_handler')
             or existing.metadata.get('approval_handler')
             is not tool.metadata.get('approval_handler')
         ):
@@ -396,6 +394,49 @@ def _register_tool(collected: dict[str, ToolMetadata], tool: ToolMetadata) -> No
     collected.setdefault(tool.name, tool)
 
 
+def _check_review_surface(tools: Sequence[ToolMetadata]) -> None:
+    """Inspect the complete local broker before dispatch, including nested members."""
+    validate_groups(tools)
+    entries: list[tuple[str, ToolSafetyLabels, bool, bool]] = []
+    for tool in tools:
+        labels = registration_safety_labels(tool.metadata)
+        if 'approval_limit' in tool.metadata:
+            if labels.approval_policy != 'ask' or not accepts_review(
+                tool.metadata.get('approval_handler')
+            ):
+                message = (
+                    'approval_limit needs an explicit ask rule and a handler '
+                    'that can show the action.'
+                )
+                raise ValueError(message)
+            read_limit(tool.metadata['approval_limit'])
+        if labels.approval_policy == 'ask':
+            handler = tool.metadata.get('approval_handler')
+            if callable(handler) and not accepts_review(handler):
+                message = f'Tool {tool.name!r} requires an approval_handler that accepts arguments.'
+                raise ValueError(message)
+        named = any(
+            item.get('approval_choice') is not None for item in interrupt_declarations(tool)
+        )
+        if named:
+            question = marked_choice(tool)
+            if question is None or not accepts_review(question.input_handler):
+                message = (
+                    f'Tool {tool.name!r} needs one approval choice with a handler '
+                    'that accepts arguments.'
+                )
+                raise ValueError(message)
+        constructor = isinstance(tool.target, type) and issubclass(tool.target, BaseModel)
+        entries.append((tool.name, labels, constructor, named))
+    _, missing = review_surface(entries)
+    if missing:
+        message = (
+            f'Approval needed for these tools: {", ".join(missing)}. '
+            "Set approval_policy='ask' or mark tools that only read with permissions=['read']."
+        )
+        raise ValueError(message)
+
+
 def invocation_tools(
     tools: Sequence[ToolMetadata],
     members: Sequence[object],
@@ -404,7 +445,9 @@ def invocation_tools(
     collected: dict[str, ToolMetadata] = {}
     for tool in (*tools, *delegate_tools(tools), *swarm_member_tools(members)):
         _register_tool(collected, tool)
-    return list(collected.values())
+    resolved = list(collected.values())
+    _check_review_surface(resolved)
+    return resolved
 
 
 def swarm_member_tools(members: Sequence[object]) -> list[ToolMetadata]:
@@ -493,6 +536,8 @@ def _function_tool_spec(tool: ToolMetadata, *, timeout_ms: int | None = None) ->
         'input_schema': copy.deepcopy(tool.input_schema),
     }
     payload.update(labels.model_dump(mode='json', exclude_none=True))
+    if 'approval_group' in tool.metadata:
+        payload['approval_group'] = tool.metadata['approval_group']
     if isinstance(tool.output_schema, dict):
         payload['output_schema'] = dict(cast('Mapping[str, object]', tool.output_schema))
     if isinstance(tool.target, type) and issubclass(tool.target, BaseModel):
@@ -507,7 +552,7 @@ def _function_tool_spec(tool: ToolMetadata, *, timeout_ms: int | None = None) ->
     if producer_requirements:
         payload['argument_producer_requirements'] = producer_requirements
     _apply_compose_argument_policies(payload, tool)
-    interrupt_edges = _interrupt_dependencies(tool)
+    interrupt_edges = interrupt_declarations(tool)
     if interrupt_edges:
         payload['interrupt_dependencies'] = interrupt_edges
     return payload
@@ -578,8 +623,9 @@ def _apply_compose_argument_policies(payload: JsonObject, tool: ToolMetadata) ->
         }
 
 
-def _interrupt_dependencies(tool: ToolMetadata) -> list[JsonObject]:
-    """Serialize human-owned arguments without serializing their local callbacks."""
+def interrupt_declarations(tool: ToolMetadata) -> list[JsonObject]:
+    """Only ordinary details and named list choices need a separate question on the wire."""
+    gate = approval_question(tool)
     raw = getattr(tool.target, INTERRUPT_DEPENDENCIES_ATTR, None)
     if not isinstance(raw, list):
         return []
@@ -589,9 +635,14 @@ def _interrupt_dependencies(tool: ToolMetadata) -> list[JsonObject]:
             'prompt_source': dependency.prompt_source,
             'question': _interrupt_question(dependency),
             'response_schema': _interrupt_response_schema(tool, dependency),
+            **(
+                {'approval_choice': dependency.approval_choice}
+                if dependency.approval_choice is not None
+                else {}
+            ),
         }
         for dependency in cast('list[object]', raw)
-        if isinstance(dependency, InterruptDependency)
+        if isinstance(dependency, InterruptDependency) and dependency is not gate
     ]
 
 
@@ -863,10 +914,17 @@ __all__ = [
     'MEMORY_SKILLS_PATH',
     'MEMORY_SKILL_PATH',
     'MEMORY_USER_PATH',
+    'OWN_GENERATED_BY_SLOT_PATH',
+    'OWN_GENERATED_CAPABILITY_PATH',
+    'OWN_GENERATED_FILE_PATH',
+    'OWN_VAULT_LOCATION_PATH',
+    'OWN_VAULT_PREPARE_PATH',
+    'OWN_VAULT_PUBLISH_PATH',
     'RESOURCES_PATH',
     'RESOURCE_BIND_PATH',
     'RESOURCE_PATH',
     'RESOURCE_REBIND_PATH',
+    'RESOURCE_REPROCESS_PATH',
     'RESOURCE_RESTORE_PATH',
     'SESSION_CANCEL_PATH',
     'SESSION_EVENTS_PATH',
@@ -881,7 +939,9 @@ __all__ = [
     'THREADS_PATH',
     'THREAD_APPROVALS_PATH',
     'THREAD_EVENTS_PATH',
+    'THREAD_INTERRUPT_CANCEL_PATH',
     'THREAD_INTERRUPT_RESPONSES_PATH',
+    'THREAD_INTERRUPT_REVIEW_PATH',
     'THREAD_MESSAGES_PATH',
     'THREAD_STATE_PATH',
     'THREAD_TIME_TRAVEL_PATH',

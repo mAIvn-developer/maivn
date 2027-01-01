@@ -8,12 +8,14 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias, cast
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, model_validator
 
 from maivn._internal.api.async_stream import run_blocking
+from maivn._internal.compat.logging import get_logger
 from maivn._internal.compat.privacy import PIIWhitelist
 from maivn._internal.memory import MemoryScope
 from maivn._internal.wire import (
     RESOURCE_BIND_PATH,
     RESOURCE_PATH,
     RESOURCE_REBIND_PATH,
+    RESOURCE_REPROCESS_PATH,
     RESOURCE_RESTORE_PATH,
     RESOURCES_PATH,
 )
@@ -21,6 +23,7 @@ from maivn._internal.wire import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from maivn._internal.own_vault import OwnVault
     from maivn._internal.transport.http import HttpJsonClient
 
 JsonObject: TypeAlias = dict[str, Any]
@@ -154,6 +157,9 @@ class ResourceDeleteResponse(BaseModel):
     model_config = ConfigDict(extra='forbid', frozen=True)
 
     success: StrictBool
+    #: The document is gone for you, but we haven't finished removing our own copy. An
+    #: original in your own vault stays there until you delete the document again.
+    pending: StrictBool = False
 
 
 class _ResourceListResponse(BaseModel):
@@ -170,11 +176,14 @@ class ResourcesClient:
     def for_user(self, user_id: str) -> ResourcesClient:
         """Return independent customer management; derive user_id on a trusted backend."""
         http = self._get_http().for_user(user_id)
-        return ResourcesClient(lambda: http)
+        return ResourcesClient(lambda: http, own_vault=self._own_vault)
 
-    def __init__(self, http: Callable[[], HttpJsonClient]) -> None:
+    def __init__(
+        self, http: Callable[[], HttpJsonClient], *, own_vault: OwnVault | None = None
+    ) -> None:
         """Create a resources facade backed by a bound HTTP client accessor."""
         self._get_http = http
+        self._own_vault = own_vault
 
     def upload(
         self,
@@ -184,7 +193,12 @@ class ResourcesClient:
         name: str,
         options: ResourceUploadOptions | None = None,
     ) -> ResourceRecord:
-        """Upload bytes and register one resource."""
+        """Upload bytes and register one resource.
+
+        In a project that keeps private documents in your own vault, the original is
+        encrypted with your key in your folder. It is sent to us to have private details
+        removed; we store the redacted copy, not the original.
+        """
         return run_blocking(
             lambda: self.aupload(
                 content,
@@ -218,9 +232,29 @@ class ResourcesClient:
             metadata=dict(resolved_options.metadata),
             pii_whitelist=resolved_options.pii_whitelist,
         )
+        http, payload = self._get_http(), _dump_model(request)
         return ResourceRecord.model_validate(
-            await self._get_http().post(RESOURCES_PATH, _dump_model(request)),
+            await http.post(RESOURCES_PATH, payload)
+            if self._own_vault is None
+            else await self._own_vault.upload(
+                http, payload, content=content, shared=request.scope.shared
+            )
         )
+
+    def open_original(self, resource_id: str) -> bytes:
+        """Return the exact original of a document in your own vault.
+
+        It is read from your folder with your key and is not sent anywhere. A client bound
+        with ``for_user`` opens that user's documents and shared ones.
+        """
+        return run_blocking(lambda: self.aopen_original(resource_id))
+
+    async def aopen_original(self, resource_id: str) -> bytes:
+        """Return the exact original of a document in your own vault asynchronously."""
+        if self._own_vault is None:
+            message = 'Open originals through Client.resources.'
+            raise RuntimeError(message)
+        return await self._own_vault.original(resource_id, user=self._get_http().memory_subject)
 
     def list(
         self,
@@ -286,8 +320,18 @@ class ResourcesClient:
 
     async def adelete(self, resource_id: str) -> ResourceDeleteResponse:
         """Soft-delete one portal resource asynchronously."""
-        path = RESOURCE_PATH.format(resource_id=resource_id)
-        return ResourceDeleteResponse.model_validate(await self._get_http().delete(path))
+        path = RESOURCE_PATH.format(resource_id=resource_id) + '?include_pending=true'
+        deleted = ResourceDeleteResponse.model_validate(await self._get_http().delete(path))
+        if deleted.pending:
+            get_logger().warning(
+                'Document %s is deleted from the project, but we have not finished removing our '
+                'copy. Its original stays in your vault. Delete the document again later to '
+                'remove it there too.',
+                resource_id,
+            )
+        elif deleted.success and self._own_vault is not None:
+            await self._own_vault.forget(resource_id)
+        return deleted
 
     def bind(
         self,
@@ -311,6 +355,18 @@ class ResourcesClient:
         """Bind one resource asynchronously to an agent or swarm scope."""
         path = RESOURCE_BIND_PATH.format(resource_id=resource_id)
         payload: JsonObject = {'binding_type': binding_type, 'target_id': target_id}
+        return ResourceRecord.model_validate(await self._get_http().post(path, payload))
+
+    def reprocess(self, resource_id: str, *, expected_updated_at: str) -> ResourceRecord:
+        """Process the stored file again if the version you read is still current."""
+        return run_blocking(
+            lambda: self.areprocess(resource_id, expected_updated_at=expected_updated_at)
+        )
+
+    async def areprocess(self, resource_id: str, *, expected_updated_at: str) -> ResourceRecord:
+        """Queue the current file without uploading another copy or changing its binding."""
+        path = RESOURCE_REPROCESS_PATH.format(resource_id=resource_id)
+        payload: JsonObject = {'expected_updated_at': expected_updated_at}
         return ResourceRecord.model_validate(await self._get_http().post(path, payload))
 
     def restore(self, resource_id: str) -> ResourceRecord:

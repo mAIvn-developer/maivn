@@ -138,7 +138,8 @@ def test_durable_interrupt_uses_registered_handler_and_records_local_consent(
     calls: list[str] = []
     prompts: list[str] = []
 
-    def handler(prompt: str) -> bool:
+    def handler(prompt: str, *, arguments: dict[str, object]) -> bool:
+        assert arguments == {'secret': '[credential]'}
         prompts.append(prompt)
         assert 'PRIVATE-RECORD' not in prompt
         return approved
@@ -171,15 +172,20 @@ def test_durable_interrupt_uses_registered_handler_and_records_local_consent(
             position=0,
             event_type='interrupt_required',
             data={
-                'interrupt': {
-                    'kind': 'tool_argument',
-                    'tool_name': 'danger',
-                    'argument_name': '__tool_approval__',
-                    'thread_id': 'thread',
-                    'checkpoint_id': f'tool-approval-{call.lineage.session_id}-{call.call_id}',
-                    'session_id': call.lineage.session_id,
-                    'question': 'PRIVATE-RECORD',
-                    'tool_call': call.model_copy(update={'arguments': {}}).model_dump(mode='json'),
+                'payload': {
+                    'sdk_approval_arguments': call.arguments,
+                    'interrupt': {
+                        'kind': 'tool_argument',
+                        'tool_name': 'danger',
+                        'argument_name': '__tool_approval__',
+                        'thread_id': 'thread',
+                        'checkpoint_id': f'tool-approval-{call.lineage.session_id}-{call.call_id}',
+                        'session_id': call.lineage.session_id,
+                        'question': 'PRIVATE-RECORD',
+                        'tool_call': call.model_copy(update={'arguments': {}}).model_dump(
+                            mode='json'
+                        ),
+                    },
                 }
             },
         )
@@ -385,3 +391,42 @@ def test_historical_freeform_labels_become_denied_tools_without_crashing_run(
     assert result.status == 'error'
     assert result.error.code == 'tool_authorization_required'
     assert calls == []
+
+
+@pytest.mark.parametrize('value', ['Send', 'Cancel', True])
+@pytest.mark.parametrize('policy', [None, 'allow', 'ask'])
+def test_a_start_and_a_legacy_grant_are_not_a_local_choice_preview(
+    value: object, policy: str | None
+) -> None:
+    """Require a preview of the resolved call, even if the frame names the yes label."""
+    calls: list[object] = []
+
+    def ask(prompt: str) -> str:
+        raise AssertionError(prompt)
+
+    @depends_on_interrupt(
+        'decision', ask, choices=['Send', 'Cancel'], prompt='Send it?', approval_choice='Send'
+    )
+    def send(decision: object) -> None:
+        calls.append(decision)
+
+    def before(_payload: object) -> None:
+        calls.append('hook')
+
+    tool = ToolMetadata(
+        name='send',
+        target=send,
+        metadata={'approval_policy': policy} if policy is not None else {},
+        before_execute=before,
+    )
+    event = _start('send', {'decision': value})
+    call = ToolCall.model_validate(event.payload['tool_call'])
+    runtime = LocalToolRuntime([tool], private_data=None)
+    runtime.record_tool_approval(call, arguments_delivered=True)
+    outcome = asyncio.run(runtime.outcome_for_event(event))
+    assert outcome is not None
+    assert outcome.status == 'error'
+    assert outcome.error.code == 'tool_authorization_required'
+    saved = asyncio.run(runtime.run_saved_call(call))
+    assert saved.status == 'error'
+    assert not calls

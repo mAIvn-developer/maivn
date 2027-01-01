@@ -547,6 +547,72 @@ async def run_threads(api: FakeApi) -> None:
         pass
 
 
+async def review_waiting_action(api: FakeApi) -> None:
+    """Read, inspect and answer held approvals and cancel a separate waiting question."""
+    client = api.client(private_data_store=None, auto_detect_timezone=False)
+    for kind in ('approval', 'choice', 'cancel'):
+        choice = kind == 'choice'
+        wait = {
+            'approval': 'tool-approval-' + 'a' * 32,
+            'choice': 'tool-choice-00000000-0000-4000-8000-000000000001',
+            'cancel': 'tool-argument-' + 'b' * 32,
+        }[kind]
+        user = 'sdk-user' if choice else 'usr_1'
+        question = {
+            'kind': 'tool_argument',
+            'checkpoint_id': wait,
+            'thread_id': 'thr_1',
+            'session_id': 'ses_1',
+            'invocation_id': 'inv_1',
+            'tool_name': 'save',
+            'question': 'Save the record?',
+            'tool_call': {
+                'call_id': 'c-1',
+                'spec_ref': {'namespace': 'support', 'tool_id': 'save', 'version': 'v1'},
+                'arguments': {},
+                'lineage': {'session_id': 'ses_1', 'invocation_id': 'inv_1'},
+            },
+            'argument_name': 'decision' if choice else '__tool_approval__',
+            'response_schema': {'type': 'string', 'enum': ['Save', 'Skip']}
+            if choice
+            else {'type': 'boolean'},
+        }
+        if kind == 'cancel':
+            question.update(argument_name='title', response_schema={'type': 'string'})
+        api.answer(
+            'GET',
+            '/v1/threads/thr_1',
+            Reply(json={**THREAD_STATE, 'active_checkpoint_id': wait, 'interrupt': question}),
+        )
+        held = await client.aget_thread('thr_1', user_id=user)
+        route = f'/v1/threads/thr_1/interrupts/{wait}'
+        if kind == 'cancel':
+            api.answer('POST', route + '/cancel', Reply(status=HTTPStatus.NO_CONTENT))
+            await client.acancel_question(held, user_id=user)
+            continue
+        api.answer(
+            'POST',
+            route + '/review',
+            Reply(
+                json={
+                    'wait_id': wait,
+                    'call_id': 'c-1',
+                    'tool_name': 'save',
+                    'arguments': {'decision': 'Save', 'title': 'record'}
+                    if choice
+                    else {'title': 'record'},
+                    'approval_choice': 'Save' if choice else None,
+                    'preview_id': '00000000-0000-4000-8000-000000000002',
+                }
+            ),
+        )
+        api.answer(
+            'POST', route + '/responses', Reply(status=HTTPStatus.ACCEPTED, json=ACCEPTED_JSON)
+        )
+        review = await client.areview_action(held, user_id=user)
+        await review.arespond(answer='Save' if choice else True)
+
+
 async def run_bound_thread(api: FakeApi) -> None:
     """Send, stream, replay and read one thread through its bound handle."""
     api.answer(
@@ -654,6 +720,7 @@ DRIVERS = (
     run_cancel_on_close,
     run_sessions,
     run_threads,
+    review_waiting_action,
     run_bound_thread,
     run_decisions,
     run_decision_run,

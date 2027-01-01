@@ -28,6 +28,7 @@ from maivn_contracts.scenarios import (
 )
 
 from maivn.__version__ import __version__
+from maivn._internal.action_review import ActionReview
 from maivn._internal.artifacts import (
     ArtifactDownload,
     ArtifactListPage,
@@ -260,6 +261,7 @@ __all__ = [  # noqa: RUF022 - preserve the established public export grouping.
     'VaultSetupError',
     '__version__',
     # --- v2-native surface (preserved) ---
+    'ActionReview',
     'ApprovalDecision',
     'ArtifactDownload',
     'ArtifactListPage',

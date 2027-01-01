@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.7.0] - 2026-12-30
+
+### Added
+
+- `client.review_action()` and `client.areview_action()` show the pending action and its inputs. Use the review to approve or decline. Changing the inputs requires a new review.
+- A tool can identify the one choice that approves an action with `approval_choice`. Related actions can share a review with `approval_group` and `approval_group_handler`.
+- Your own document vault. When a project admin chooses in the Portal that private documents are kept in your own vault, `client.resources.upload` saves the original and its private values in an encrypted folder on your system, and the platform stores only the redacted copy. The file is sent to the platform once to have its private details removed; the original is not stored there. Tools that run in your process, and the answers your program reads, get the real values. Set `MAIVN_VAULT_DIRECTORY` and `MAIVN_VAULT_KEY`, or pass `LocalVaultConfig`, and back up both: nobody can bring the originals back without them.
+- `client.resources.open_original()` and `aopen_original()` return the exact original of a document in your own vault.
+- `MCPServer.allow_document_values`, off by default, says whether a tool server may receive private values from those documents.
+- By default a tool that received private document values cannot send a generated file. The call fails with `sdk_document_file_refused` and the run continues. For a project using its own vault, `own_vault_generated_files=True` lets the client keep supported file originals locally.
+- A tool that declares a value from such a document in `private_data` or `known_pii_values` is refused with `sdk_document_value_declared`, because declared values are sent to the platform. Use the value in the message text instead.
+
+### Changed
+
+- Action reviews require maivn-contracts 0.1.13 or later.
+- `client.resources.upload` first asks the platform where the project keeps private documents, once per client.
+- `local_vault` can be passed together with your own `private_data_store`. It is then used for documents only. Before, this raised `ValueError`.
+
+### Fixed
+
+- The client can wait for a pending review without resending an answer whose delivery is uncertain.
+- A run no longer gets stuck when the model asks for more than 256 tool calls in one step. The results are sent in groups. If the platform refuses tool results, the run now ends at once with that error. Before, it waited until its time limit.
+
 ## [3.6.0] - 2026-12-25
 
 **Read this before you upgrade: `approval_policy='ask'` now stops tools that ran without asking before.** Up to 3.5.0, `'ask'` and `'deny'` had no effect on an ordinary tool. Now a run pauses at every tool with `'ask'` until a person answers, and a tool with `'deny'` is refused.

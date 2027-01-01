@@ -22,7 +22,12 @@ from maivn import (
     toolset,
     toolset_options,
 )
-from maivn._internal.compat.decorators import TOOL_DEPENDENCIES_ATTR, ToolDependency
+from maivn._internal.compat.decorators import (
+    EXECUTION_CONTROLS_ATTR,
+    TOOL_DEPENDENCIES_ATTR,
+    ToolDependency,
+)
+from maivn._internal.compat.tooling import ToolingScopeMixin
 from maivn._internal.tool_authority import registration_safety_labels
 
 
@@ -399,3 +404,95 @@ def test_options_readers_return_what_the_decorators_recorded() -> None:
     assert method is not None
     assert method.name == 'go'
     assert toolify_options(Unmarked.run) is None
+
+
+def test_tools_can_be_registered_without_cache_fields_but_never_replace_a_broken_registry() -> None:
+    """Small scopes get an independent list. A malformed registry stays visible."""
+    plain = ToolingScopeMixin()
+    other = ToolingScopeMixin()
+
+    def read() -> str:
+        return 'result'
+
+    assert plain.add_tool(read) is read
+    assert [item.name for item in plain.list_tools()] == ['read']
+    assert other.list_tools() == []
+    broken = ToolingScopeMixin()
+    vars(broken)['tools'] = ('unexpected',)
+    with pytest.raises(TypeError, match='registry must be a list'):
+        broken.add_tool(read)
+    assert vars(broken)['tools'] == ('unexpected',)
+
+
+def test_builder_dependency_reaches_an_undecorated_tool_and_rejects_incompatible_metadata() -> None:
+    """A builder can attach a new dependency, but may not overwrite damaged metadata."""
+    agent = _agent()
+    builder = depends_on_tool('receipt', 'proof')(agent.toolify(name='finish'))
+
+    def finish(proof: str) -> str:
+        return proof
+
+    builder(finish)
+    assert getattr(finish, TOOL_DEPENDENCIES_ATTR) == [
+        ToolDependency('proof', 'receipt', 'receipt')
+    ]
+
+    def incompatible(proof: str) -> str:
+        return proof
+
+    setattr(incompatible, TOOL_DEPENDENCIES_ATTR, 'unexpected')
+    with pytest.raises(TypeError, match='metadata must be a list'):
+        builder(incompatible)
+    assert getattr(incompatible, TOOL_DEPENDENCIES_ATTR) == 'unexpected'
+    assert [item.name for item in agent.list_tools()] == ['finish']
+
+
+def test_shadowed_connector_method_does_not_become_a_tool(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A connector can disable a method for just one account."""
+
+    @toolset(require_marker=False)
+    class Actions:
+        def send(self) -> str:
+            return 'sent'
+
+        def read(self) -> str:
+            return 'read'
+
+    actions = Actions()
+    monkeypatch.setattr(actions, 'send', None)
+    registered = _agent().add_toolset(actions)
+    assert [item.name for item in registered] == ['ACTIONS_read']
+
+
+def test_registration_rejects_an_add_hook_that_loses_the_new_handle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A broken adapter cannot inherit a previously registered tool's options."""
+
+    @toolset(require_marker=False)
+    class Actions:
+        def read(self) -> str:
+            return 'read'
+
+    scope = ToolingScopeMixin()
+
+    def discard(*_args: object, **_kwargs: object) -> None:
+        return None
+
+    monkeypatch.setattr(scope, 'add_tool', discard)
+    with pytest.raises(RuntimeError, match='did not append'):
+        scope.add_toolset(Actions())
+    assert scope.list_tools() == []
+
+
+def test_unrecognized_execution_records_do_not_turn_into_permissions() -> None:
+    """Only typed controls may affect a tool's execution."""
+
+    def read() -> str:
+        return 'read'
+
+    setattr(read, EXECUTION_CONTROLS_ATTR, [{'kind': 'invalid'}])
+    scope = ToolingScopeMixin()
+    scope.add_tool(read)
+    (registered,) = scope.list_tools()
+    assert 'execution_controls' not in registered.metadata

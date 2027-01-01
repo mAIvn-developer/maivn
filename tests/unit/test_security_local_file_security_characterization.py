@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, cast
 
 import pytest
 
+from maivn._internal import local_file_security
 from maivn._internal.local_file_security import (
     StateLock,
     is_link,
@@ -24,6 +25,8 @@ if TYPE_CHECKING:
 _WINDOWS = os.name == 'nt'
 _NOT_PRIVATE_WINDOWS = 'watcher state directory must allow access only to its current user owner'
 _EVERYONE = '*S-1-1-0'
+_OWNER_RIGHTS = '*S-1-3-4'
+_ADMINISTRATORS = '*S-1-5-32-544'
 windows_only = pytest.mark.skipif(not _WINDOWS, reason='Windows ACL behavior')
 posix_only = pytest.mark.skipif(_WINDOWS, reason='POSIX permission-bit behavior')
 
@@ -140,6 +143,35 @@ def test_existing_inherited_directory_is_refused(tmp_path: Path) -> None:
     shared.mkdir()
     with pytest.raises(ValueError, match=f'^{_NOT_PRIVATE_WINDOWS}$'):
         private_directory(shared)
+
+
+@windows_only
+def test_the_built_in_administrator_has_private_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Windows names that account LA in a descriptor, not by its SID."""
+    computer = _current_user_sid().rpartition('-')[0]
+
+    def its_own_folder(_path: Path) -> str:
+        return 'O:LAD:P(A;OICI;FA;;;LA)'
+
+    monkeypatch.setattr(local_file_security, '_windows_sid', lambda: f'{computer}-500')
+    monkeypatch.setattr(local_file_security, '_windows_descriptor', its_own_folder)
+    private_directory(tmp_path)
+    monkeypatch.setattr(local_file_security, '_windows_sid', lambda: f'{computer}-1001')
+    with pytest.raises(ValueError, match=f'^{_NOT_PRIVATE_WINDOWS}$'):
+        private_directory(tmp_path)
+
+
+@windows_only
+def test_a_file_that_cannot_be_made_private_is_an_error(tmp_path: Path) -> None:
+    """Someone who may change a file's content, but not its owner, gets no private file."""
+    _icacls(tmp_path, '/inheritance:r', '/grant:r', f'*{_current_user_sid()}:(OI)(CI)M')
+    _icacls(tmp_path, '/remove', _OWNER_RIGHTS, _ADMINISTRATORS)
+    created = tmp_path / 'created'
+    created.write_bytes(b'x')
+    with pytest.raises(OSError, match='WinError'):
+        private_file(created, created=True)
 
 
 @posix_only

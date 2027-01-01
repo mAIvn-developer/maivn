@@ -283,7 +283,15 @@ def test_v1_adapter_signatures_keep_keyword_surface() -> None:
     expected = {
         'depends_on_agent': ('agent_ref', 'arg_name'),
         'depends_on_await_for': ('tool_ref', 'timing', 'instance_control'),
-        'depends_on_interrupt': ('arg_name', 'input_handler', 'prompt', 'input_type', 'choices'),
+        'depends_on_interrupt': (
+            'arg_name',
+            'input_handler',
+            'prompt',
+            'input_type',
+            'choices',
+            'approval_choice',
+            'approval',
+        ),
         'depends_on_private_data': ('data_key', 'arg_name'),
         'depends_on_reevaluate': ('tool_ref', 'timing', 'instance_control'),
         'depends_on_tool': ('tool_ref', 'arg_name', 'revision_policy', 'result_scope'),
@@ -306,6 +314,11 @@ def test_v1_adapter_signatures_keep_keyword_surface() -> None:
 
     for name, parameters in expected.items():
         assert _parameter_names(getattr(maivn, name)) == parameters
+
+    interrupt = inspect.signature(maivn.depends_on_interrupt).parameters
+    for name, default in (('approval_choice', None), ('approval', False)):
+        assert interrupt[name].kind == inspect.Parameter.KEYWORD_ONLY
+        assert interrupt[name].default is default
 
     result_scope = inspect.signature(maivn.depends_on_tool).parameters['result_scope']
     assert result_scope.kind == inspect.Parameter.KEYWORD_ONLY

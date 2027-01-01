@@ -96,9 +96,10 @@ for one thread. Async applications can await `client.aforget_private_data(thread
 These methods do not delete server-held data or uploaded documents.
 Explicit `Client(private_data_store=None)` disables local persistence.
 You can also supply your own `PrivateDataStore` implementation.
-Set `Client(restore_private_values=False)` to receive placeholder-only output instead of resolved caller values.
+Set `Client(restore_private_values=False)` to keep private values masked in the
+output you receive. Your local tools still receive the values they need.
 
-This automatic store holds caller-declared placeholder values. Private file
+This automatic store holds the private values you declare. Private file
 uploads and document retrieval retain their separate API and authorization
 requirements.
 
@@ -144,10 +145,9 @@ print(result.value, result.source, result.primary.status)
 
 Only requests declared `privacy='public'` and approved by `authorize` are sent.
 Mark private values inside otherwise public text with
-`DecisionRequest(..., private_data={'customer_name': 'Priya Raman'})`: the
-platform replaces them with placeholders before the decision model sees
-anything. A placeholder verdict is resolved locally and must still match a declared
-choice. Raw marked values reach the platform shield, never the decision model.
+`DecisionRequest(..., private_data={'customer_name': 'Priya Raman'})`.
+The platform receives those values and keeps them out of the decision model's
+input. The answer you receive must still match one of your declared choices.
 Plain unmarked text receives no automatic redaction. Your fallback receives the
 original request and must enforce your application's privacy policy.
 Pass `client=Client(...)` to reuse an existing client's settings.
@@ -521,8 +521,8 @@ reason, step count, retained progress cursor, and any retained shielded final
 message/result. Retained session events are available through the existing
 `/v1/sessions/{session_id}/events` replay endpoint. Reads require the original
 active owner key and project access. The ordinary process-local `/result` endpoint
-is not the durable job result API. Private values remain process-only; status and
-replayed events keep placeholders rather than restoring private values.
+is not the durable job result API. Private values stay in the calling process.
+They remain masked in status responses and replayed events.
 
 Cancellation prevents new work, but cannot undo an external effect already sent.
 Late receipts still settle costs. Server/replica loss ends the job as interrupted

@@ -157,6 +157,36 @@ def test_unusable_context_values_become_none() -> None:
 # --- waiting and retrying -------------------------------------------------------------
 
 
+def _pending_save() -> httpx.Response:
+    return httpx.Response(
+        HTTPStatus.SERVICE_UNAVAILABLE,
+        json={
+            'code': 'checkpoint_storage_unavailable',
+            'context': {'checkpoint_save_pending': True},
+        },
+    )
+
+
+def test_save_and_capacity_share_the_original_wait_budget(waits: list[float]) -> None:
+    """The one extra second must not restart the customer's concurrent job wait."""
+    transport = _Script(_refusal, _pending_save, _refusal, _ok)
+    with pytest.raises(ConcurrentJobsLimitError):
+        asyncio.run(
+            _http(transport, wait_budget=10).post_run_start('/response', {}, saved_answer=True)
+        )
+    assert waits == [5, 1]
+    assert len(transport.requests) == 3
+
+
+def test_save_delay_cannot_retry_a_new_run(waits: list[float]) -> None:
+    """A new run is never part of a question handoff."""
+    transport = _Script(_pending_save, _ok)
+    with pytest.raises(MaivnHTTPError):
+        asyncio.run(_http(transport).post_run_start('/v1/invoke', {}))
+    assert not waits
+    assert len(transport.requests) == 1
+
+
 def test_a_run_start_waits_and_resends_the_same_request(waits: list[float]) -> None:
     """Two refusals, then admission: two waits and three identical requests."""
     transport = _Script(_refusal, _refusal, _ok)

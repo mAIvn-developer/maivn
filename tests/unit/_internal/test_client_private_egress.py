@@ -229,3 +229,31 @@ def test_client_can_request_placeholder_only_output_without_changing_default() -
         assert response.response == f'Serial {expected}.'
         assert response.result == {'serial_number': expected}
     assert seen_queries == ['', 'redacted_output=true']
+
+
+def test_unnamed_message_values_do_not_become_named_local_values() -> None:
+    """Never guess a key for private data supplied without a name."""
+    message = RedactedMessage(
+        content='Check my request.',
+        known_pii_values=[
+            'Unnamed text',
+            PrivateData(label='Customer', value='Another unnamed value'),
+            PrivateData(name='serial_number', value=_SERIAL),
+        ],
+    )
+    assert _local_resolution_data(message, None) == {'serial_number': _SERIAL}
+
+
+def test_top_level_event_restores_only_the_named_value_in_a_copy() -> None:
+    """A continuation may carry text outside a nested payload."""
+    source = StreamEvent(
+        position=1, event_type='final', data={'content': 'Unit {_{serial_number}_}'}
+    )
+    plain = StreamEvent(position=2, event_type='final', data={'content': 'Unchanged'})
+    restored, unchanged = asyncio.run(_collect([source, plain], {'serial_number': _SERIAL}))
+    assert restored.data['content'] == f'Unit {_SERIAL}'
+    assert restored.data['private_value_restorations'] == [
+        {'path': '/content', 'start': 5, 'end': 5 + len(_SERIAL), 'key': 'serial_number'},
+    ]
+    assert unchanged.data == plain.data
+    assert source.data == {'content': 'Unit {_{serial_number}_}'}

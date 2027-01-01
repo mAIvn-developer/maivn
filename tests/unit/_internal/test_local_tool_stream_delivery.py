@@ -12,6 +12,7 @@ import pytest
 from maivn import Agent, MaivnSDKError
 from maivn._internal import stream_delivery
 from maivn._internal.client_stream import stream_with_local_tools
+from maivn._internal.errors import MaivnHTTPError
 from maivn._internal.models import StreamEvent
 from maivn._internal.tool_runtime import LocalToolRuntime
 
@@ -351,3 +352,89 @@ def test_first_completed_post_failure_survives_later_delivery_overflow(
             assert raised.value is failure
 
     asyncio.run(asyncio.wait_for(exercise(), timeout=_TIMEOUT))
+
+
+async def _one_layer(count: int, http: _ToolHttp, idle: asyncio.Event) -> list[str]:
+    """Run one layer of `count` calls on a run that then says nothing more by itself."""
+    agent = Agent(name='Echo', api_key='mvn_test_key')
+
+    @agent.toolify(name='echo', description='Echo one value.')
+    async def echo(text: str) -> str:
+        return text
+
+    _ = echo
+
+    async def source() -> AsyncIterator[StreamEvent]:
+        for index in range(count):
+            yield _tool_start(index + 1, f'call-{index}')
+        yield _layer_started(count + 1)
+        await idle.wait()
+        yield _event(count + 2)
+
+    async with aclosing(_stream(source(), agent, http)) as stream:
+        return [event.event_type async for event in stream]
+
+
+@pytest.mark.parametrize(('count', 'sizes'), [(256, [256]), (257, [256, 1]), (600, [256, 256, 88])])
+def test_a_large_layer_is_sent_in_groups_the_platform_takes(count: int, sizes: list[int]) -> None:
+    """Every result arrives once and in order, never more than 256 in one request."""
+    posted: list[list[str]] = []
+
+    async def exercise() -> list[str]:
+        idle = asyncio.Event()
+
+        async def acknowledge(ids: list[str]) -> None:
+            posted.append(ids)
+            if sum(map(len, posted)) == count:
+                idle.set()
+
+        return await _one_layer(count, _ToolHttp(acknowledge), idle)
+
+    received = asyncio.run(asyncio.wait_for(exercise(), timeout=_TIMEOUT))
+
+    assert [len(ids) for ids in posted] == sizes
+    assert [call_id for ids in posted for call_id in ids] == [f'call-{n}' for n in range(count)]
+    assert received.count('system_tool_complete') == count
+
+
+@pytest.mark.parametrize('refused', [1, 2])
+def test_a_refused_group_ends_the_stream_at_once(refused: int) -> None:
+    """The run would wait for these results until its time limit, so nobody waits with it."""
+    posted: list[int] = []
+
+    async def exercise() -> None:
+        async def acknowledge(ids: list[str]) -> None:
+            posted.append(len(ids))
+            if len(posted) == refused:
+                raise MaivnHTTPError(status_code=422, reason='refused', code='validation_error')
+
+        await _one_layer(600, _ToolHttp(acknowledge), asyncio.Event())
+
+    with pytest.raises(MaivnHTTPError) as raised:
+        asyncio.run(asyncio.wait_for(exercise(), timeout=_TIMEOUT))
+
+    assert raised.value.code == 'validation_error'
+    assert posted == [256] * refused
+
+
+def test_a_late_group_does_not_hold_back_the_next(caplog: pytest.LogCaptureFixture) -> None:
+    """One call that ran out of time says nothing about the results in the other groups."""
+    posted: list[int] = []
+
+    async def exercise() -> None:
+        idle = asyncio.Event()
+
+        async def acknowledge(ids: list[str]) -> None:
+            posted.append(len(ids))
+            if len(posted) == 1:
+                raise MaivnHTTPError(status_code=404, reason='late', code='unknown_tool_call')
+            idle.set()
+
+        await _one_layer(300, _ToolHttp(acknowledge), idle)
+
+    asyncio.run(asyncio.wait_for(exercise(), timeout=_TIMEOUT))
+
+    assert posted == [256, 44]
+    assert 'unknown_tool_call' in caplog.text
+    assert 'batch_size=256' in caplog.text
+    assert 'discarded' not in caplog.text

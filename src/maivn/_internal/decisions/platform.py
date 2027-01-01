@@ -23,10 +23,11 @@ from maivn._internal.decisions.models import (
     Probability,
 )
 from maivn._internal.decisions.session import linked_session_id
+from maivn._internal.document_masking import DocumentValueConflictError
 from maivn._internal.private_placeholders import resolve_private_placeholders
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from maivn._internal.client import Client
 
@@ -148,14 +149,22 @@ class PlatformDecisions:
         if not all(allowed):
             raise ProviderError(DecisionStatus.BLOCKED)
         wire_names = [f'q{index}' for index in range(len(validated))]
+        # Application code may ask about an answer it got, a tool about what it received.
+        client = self._platform()
+        vault = client._own_vault  # noqa: SLF001 - the same client's documents.  # pyright: ignore[reportPrivateUsage]
+        outgoing = vault.cover
+        private_data, sent_keys = _covered_values(validated, outgoing)
         body: dict[str, object] = {
-            'state': validated[0].state,
+            'state': outgoing(validated[0].state),
             'questions': [
                 {
                     'name': wire_name,
-                    'instructions': request.instructions,
+                    'instructions': outgoing(request.instructions),
                     'choices': [
-                        {'key': choice.key, 'description': choice.description}
+                        {
+                            'key': outgoing(choice.key),
+                            'description': outgoing(choice.description),
+                        }
                         for choice in request.choices
                     ],
                 }
@@ -166,25 +175,45 @@ class PlatformDecisions:
             body['images'] = [image.model_dump(mode='json') for image in validated[0].images]
         if validated[0].private_data:
             # Marked values travel only to the platform shield, never to a model.
-            body['private_data'] = validated[0].private_values
+            body['private_data'] = private_data
         linked = linked_session_id(self._session_id)
         if linked:
             body['session_id'] = linked
         try:
             # The SDK's own authenticated client; the runtime owns the total deadline.
-            http = self._platform()._http()  # noqa: SLF001 - reuse the authenticated SDK transport.  # pyright: ignore[reportPrivateUsage]
+            http = client._http()  # noqa: SLF001 - reuse the authenticated SDK transport.  # pyright: ignore[reportPrivateUsage]
             payload = await http.post(DECISIONS_PATH, body)
         except httpx.TimeoutException:
             raise ProviderError(DecisionStatus.TIMEOUT) from None
         except Exception:  # noqa: BLE001 - any platform failure routes to the baseline.
             raise ProviderError(DecisionStatus.UNAVAILABLE) from None
-        return _parse(payload, validated, wire_names)
+        return _parse(payload, validated, wire_names, sent_keys)
+
+
+def _covered_values(
+    requests: Sequence[DecisionRequest], outgoing: Callable[[object], object]
+) -> tuple[object, list[dict[object, str]]]:
+    try:
+        return outgoing(requests[0].private_values), [
+            _sent_keys(item, outgoing) for item in requests
+        ]
+    except DocumentValueConflictError:
+        raise ProviderError(DecisionStatus.BLOCKED) from None
+
+
+def _sent_keys(request: DecisionRequest, outgoing: Callable[[object], object]) -> dict[object, str]:
+    """Lead from each answer as it is sent back to the answer the caller declared."""
+    keys = {outgoing(choice.key): choice.key for choice in request.choices}
+    if len(keys) != len(request.choices):
+        raise DocumentValueConflictError
+    return keys
 
 
 def _parse(
     payload: object,
     requests: Sequence[DecisionRequest],
     wire_names: list[str],
+    sent_keys: Sequence[Mapping[object, str]],
 ) -> list[DecisionPrediction | ProviderError]:
     try:
         response = _Response.model_validate(payload)
@@ -199,11 +228,14 @@ def _parse(
     if model is None or len(answers) != len(response.answers) or set(answers) != set(wire_names):
         raise ProviderError(DecisionStatus.INVALID, usage=usage, model=model)
     outcomes: list[DecisionPrediction | ProviderError] = []
-    for index, (request, wire_name) in enumerate(zip(requests, wire_names, strict=True)):
+    for index, (request, wire_name, sent) in enumerate(
+        zip(requests, wire_names, sent_keys, strict=True)
+    ):
         owned = usage if index == 0 else None
         answer = answers[wire_name]
         keys = {choice.key for choice in request.choices}
         value = _resolved(answer.value, request)
+        value = sent.get(value, value)
         if answer.status == 'refused':
             outcomes.append(ProviderError(DecisionStatus.BLOCKED, usage=owned))
         elif answer.status != 'accepted' or value not in keys or answer.confidence is None:

@@ -3,12 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, cast
 
 from maivn._internal.compat._tool_graph import compile_tool_metadata_graph
 from maivn._internal.compat.decorators import TOOL_DEPENDENCIES_ATTR, ToolDependency
-from maivn._internal.compat.mcp import MCPServer, hide_tool_args_from_model
+from maivn._internal.compat.mcp import MCPServer, MCPToolTarget, hide_tool_args_from_model
 from maivn._internal.hooks import HookBinding, compose_hooks, scope_hook_binding
 from maivn._internal.models import JsonObject, ToolMetadata
 from maivn._internal.private_placeholders import resolve_private_placeholders
@@ -17,23 +16,37 @@ if TYPE_CHECKING:
     from maivn._internal.scope.types import ToolSpec
 
 
-@dataclass(frozen=True, slots=True)
-class _MCPToolTarget:
-    """Callable bridge from a brokered SDK tool call to its registered MCP server."""
+def check_approval_defaults(scope: object) -> None:
+    """Validate both initial and reassigned defaults, including on a cached scope."""
+    policy = getattr(scope, 'approval_policy', None)
+    if policy is not None and (
+        not isinstance(policy, str) or policy not in ('allow', 'ask', 'deny')
+    ):
+        message = "approval_policy must be 'ask', 'deny', 'allow' or None"
+        raise ValueError(message)
+    handler = getattr(scope, 'approval_handler', None)
+    if handler is not None and not callable(handler):
+        message = 'approval_handler must be callable'
+        raise TypeError(message)
 
-    server: MCPServer
-    tool_name: str
-    default_args: Mapping[str, object]
-    injected_args: Mapping[str, object] = field(default_factory=dict[str, object])
 
-    def __call__(self, **arguments: object) -> JsonObject:
-        merged = dict(self.default_args)
-        merged.update(arguments)
-        # Injected arguments win. They are already hidden from the model, but a
-        # forged credential overwriting the configured one is the failure this
-        # exists to prevent, so it must lose here too.
-        merged.update(self.injected_args)
-        return self.server.call_tool(self.tool_name, merged)
+def _apply_approval_defaults(scope: object, tools: list[ToolMetadata]) -> list[ToolMetadata]:
+    """Tool and toolset win. Defaults only narrow the original authority of a tool."""
+    check_approval_defaults(scope)
+    policy = getattr(scope, 'approval_policy', None)
+    handler = getattr(scope, 'approval_handler', None)
+    if policy is None and handler is None:
+        return tools
+    result: list[ToolMetadata] = []
+    for tool in tools:
+        metadata = dict(tool.metadata)
+        # An invalid registration must still be refused. Never replace it with a broad allow.
+        if metadata.get('approval_policy') is None and policy in ('deny', 'ask'):
+            metadata['approval_policy'] = policy
+        if metadata.get('approval_policy') == 'ask' and handler is not None:
+            metadata.setdefault('approval_handler', handler)
+        result.append(tool.model_copy(update={'metadata': metadata}))
+    return result
 
 
 def compile_scope_tools(scope: object) -> list[ToolMetadata]:
@@ -47,7 +60,7 @@ def compile_scope_tools(scope: object) -> list[ToolMetadata]:
         cache = compile_tool_metadata_graph(
             [tool for tool in cast('Sequence[object]', tools) if isinstance(tool, ToolMetadata)]
         )
-        cache.extend(compile_mcp_tools(scope))
+        cache.extend(_discover_mcp_tools(scope))
         cache = _with_scope_execution_hooks(cache, scope)
         setattr(scope, '_compiled_tools_cache', cache)  # noqa: B010 - dynamic scope cache shim.
         setattr(scope, '_tools_dirty', False)  # noqa: B010 - dynamic scope cache shim.
@@ -56,7 +69,8 @@ def compile_scope_tools(scope: object) -> list[ToolMetadata]:
             '_compiled_hook_configuration',
             hook_configuration,
         )
-    return list(cast('list[ToolMetadata]', cache))
+    tools = [_review_discovered_tool(tool) for tool in cast('list[ToolMetadata]', cache)]
+    return _apply_approval_defaults(scope, tools)
 
 
 def _with_scope_execution_hooks(
@@ -163,8 +177,35 @@ def _tool_binding(
     ]
 
 
+def _review_discovered_tool(tool: ToolMetadata) -> ToolMetadata:
+    """Resolve the current server rule after discovery, before scope defaults."""
+    target = tool.target
+    if not isinstance(target, MCPToolTarget) or 'mcp_tool' not in tool.metadata:
+        return tool
+    server = target.server
+    review: JsonObject = {}
+    if server.approval_policy is not None:
+        if server.approval_policy not in ('ask', 'deny'):
+            message = "A tool server can only require 'ask' or 'deny'."
+            raise ValueError(message)
+        review['approval_policy'] = server.approval_policy
+    if server.approval_handler is not None:
+        if server.approval_policy != 'ask' or not callable(server.approval_handler):
+            message = "An approval handler needs approval_policy='ask' and a callable."
+            raise ValueError(message)
+        review['approval_handler'] = server.approval_handler
+    if target.tool_name in server.read_only_tools:
+        review['permissions'] = ['read']
+    return tool.model_copy(update={'metadata': {**tool.metadata, **review}})
+
+
 def compile_mcp_tools(scope: object) -> list[ToolMetadata]:
-    """Discover registered MCP tools and expose them through the SDK-local broker."""
+    """Return the currently authorized registrations, without agent defaults."""
+    return [_review_discovered_tool(tool) for tool in _discover_mcp_tools(scope)]
+
+
+def _discover_mcp_tools(scope: object) -> list[ToolMetadata]:
+    """Cache discovery, never the approval settings for a later invocation."""
     servers = getattr(scope, 'mcp_servers', ())
     raw_private_data = cast('Mapping[object, object] | None', getattr(scope, 'private_data', None))
     private_data = {str(key): value for key, value in (raw_private_data or {}).items()}
@@ -212,8 +253,11 @@ def compile_mcp_tools(scope: object) -> list[ToolMetadata]:
                         else f'Execute MCP tool {raw_name}.'
                     ),
                     input_schema=schema,
-                    metadata={'mcp_server': server.name, 'mcp_tool': raw_name},
-                    target=_MCPToolTarget(
+                    metadata={
+                        'mcp_server': server.name,
+                        'mcp_tool': raw_name,
+                    },
+                    target=MCPToolTarget(
                         server=server,
                         tool_name=raw_name,
                         default_args=defaults,

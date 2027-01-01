@@ -363,7 +363,7 @@ def test_tunnel_reports_liveness_and_ignores_later_urls(
         'sys.stdin.read()\n'
         'time.sleep(0.4)\n',
     )
-    with CloudflaredTunnel(4321, startup_timeout=5) as tunnel:
+    with CloudflaredTunnel(4321) as tunnel:
         assert tunnel.public_url == 'https://first-proof.trycloudflare.com'
         assert tunnel.alive is True
         with pytest.raises(

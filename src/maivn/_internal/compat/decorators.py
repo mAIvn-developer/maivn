@@ -7,7 +7,19 @@ import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from inspect import signature
-from typing import Literal, TypeAlias, TypeVar, cast, get_args, get_origin, get_type_hints, overload
+from typing import (
+    Literal,
+    Protocol,
+    TypeAlias,
+    TypeVar,
+    cast,
+    get_args,
+    get_origin,
+    get_type_hints,
+    overload,
+)
+
+from maivn_contracts.tools import ToolArgumentDependency
 
 from maivn._internal.compat.interrupts import is_agent_generated_prompt
 
@@ -25,7 +37,13 @@ F = TypeVar('F', bound=Callable[..., object])
 TClass = TypeVar('TClass', bound=type[object])
 TToolifyTarget = TypeVar('TToolifyTarget', bound=Callable[..., object] | type[object])
 ToolReference: TypeAlias = str | Callable[..., object] | type[object]
-InputHandler: TypeAlias = Callable[[str], object]
+
+
+class _ApprovalInput(Protocol):
+    def __call__(self, prompt: str, /, *, arguments: Mapping[str, object]) -> object: ...
+
+
+InputHandler: TypeAlias = Callable[[str], object] | _ApprovalInput
 InputType: TypeAlias = Literal['text', 'choice', 'boolean', 'number']
 ExecutionTiming: TypeAlias = Literal['before', 'after']
 ExecutionInstanceControl: TypeAlias = Literal['each', 'first', 'last', 'all']
@@ -92,6 +110,27 @@ class InterruptDependency:
     prompt: str = ''
     input_type: InputType = 'text'
     choices: tuple[str, ...] = ()
+    approval_choice: str | None = None
+    approval: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.approval) is not bool or (
+            self.approval
+            and (self.input_type != 'boolean' or self.choices or self.approval_choice is not None)
+        ):
+            message = 'An explicit approval requires a boolean input without choices.'
+            raise ValueError(message)
+        if self.approval_choice is None:
+            return
+        if self.input_type != 'choice':
+            message = 'approval_choice requires a list of choices'
+            raise ValueError(message)
+        # Keep SDK registration and server validation on the same contract.
+        ToolArgumentDependency(
+            arg_name=self.arg_name,
+            response_schema={'type': 'string', 'enum': list(self.choices)},
+            approval_choice=self.approval_choice,
+        )
 
     @property
     def prompt_source(self) -> Literal['authored', 'agent_generated', 'fallback']:
@@ -292,8 +331,11 @@ def depends_on_interrupt(
     prompt: str = '',
     input_type: InputType | None = None,
     choices: list[str] | None = None,
+    *,
+    approval_choice: str | None = None,
+    approval: bool = False,
 ) -> Callable[[F], F]:
-    """Declare a dependency that pauses for user input or approval."""
+    """Declare an input. Only approval=True binds a boolean to the tool's explicit ask."""
 
     def decorator(func: F) -> F:
         inferred_type, inferred_choices = _detect_input_type_from_annotation(func, arg_name)
@@ -301,8 +343,10 @@ def depends_on_interrupt(
             arg_name=arg_name,
             input_handler=input_handler,
             prompt=prompt,
-            input_type=input_type or inferred_type,
+            input_type=input_type or ('choice' if approval_choice is not None else inferred_type),
             choices=tuple(choices) if choices is not None else inferred_choices,
+            approval_choice=approval_choice,
+            approval=approval,
         )
         _append_metadata(func, INTERRUPT_DEPENDENCIES_ATTR, dependency)
         return func

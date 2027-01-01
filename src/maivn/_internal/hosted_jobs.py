@@ -17,12 +17,14 @@ from maivn._internal.wire import (
     optional_run_options,
     run_config_payload,
     skill_selection_payload,
+    to_contract_messages,
 )
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
     from maivn._internal.models import RunOptions
+    from maivn._internal.own_vault import OwnVault
     from maivn._internal.transport.http import HttpJsonClient
     from maivn.messages import SdkMessagesInput
 
@@ -60,11 +62,13 @@ class HostedJobsClient:
         options: Callable[[RunOptions | None], RunOptions],
         api_key: Callable[[], str],
         default_thread_id: Callable[[], str | None] | None = None,
+        own_vault: OwnVault | None = None,
     ) -> None:
         """Bind the existing HTTP transport and caller run options."""
         self._http, self._options = http, options
         self._default_thread_id = default_thread_id
         self._api_key = api_key
+        self._own_vault = own_vault
 
     def start(
         self,
@@ -116,8 +120,14 @@ class HostedJobsClient:
         if resolved.session_id is not None:
             message = 'hosted job session identities are server assigned'
             raise ValueError(message)
+        outgoing = message_payloads(messages)
+        if self._own_vault is not None:
+            self._own_vault.refuse_declared(to_contract_messages(messages), private_data)
+            outgoing = self._own_vault.cover_messages(
+                outgoing, user_id=resolved.user_id, thread_id=resolved.thread_id
+            )
         invoke: dict[str, Any] = {
-            'messages': message_payloads(messages),
+            'messages': outgoing,
             'run_config': run_config_payload(resolved),
             **optional_run_options(resolved),
             **skill_selection_payload(resolved),

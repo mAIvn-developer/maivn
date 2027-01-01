@@ -23,7 +23,9 @@ def _refund_shape(order_id: str, amount: int) -> None:
     """Stand in for a refund tool; only its parameters matter."""
 
 
-def _run_approval(handler: Callable[..., object]) -> list[object]:
+def _run_approval(
+    handler: Callable[..., object], *, observer: Callable[[object], None] | None = None
+) -> list[object]:
     tool = ToolMetadata(
         name='issue_refund',
         target=_refund_shape,
@@ -36,6 +38,8 @@ def _run_approval(handler: Callable[..., object]) -> list[object]:
     class ApprovalClient:
         async def asubmit_interrupt_response(self, *_args: object, **kwargs: object) -> None:
             submitted.append(kwargs['answer'])
+            if observer is not None:
+                observer(kwargs['answer'])
 
     async def events() -> AsyncIterator[StreamEvent]:
         yield StreamEvent(
@@ -100,8 +104,8 @@ def test_handler_with_var_keywords_receives_the_full_context() -> None:
 
 
 @pytest.mark.parametrize('style', ['positional', 'lambda'])
-def test_prompt_only_handlers_keep_working(style: str) -> None:
-    """Existing one-argument handlers are still called with just the prompt."""
+def test_prompt_only_handlers_cannot_approve_arguments(style: str) -> None:
+    """A handler must be able to show every input before offering consent."""
     prompts: list[str] = []
 
     def handler(prompt: str) -> bool:
@@ -113,8 +117,8 @@ def test_prompt_only_handlers_keep_working(style: str) -> None:
         return True
 
     chosen = handler if style == 'positional' else appending
-    assert _run_approval(chosen) == [True]
-    assert prompts == ['Approve this tool call?']
+    assert _run_approval(chosen) == [False]
+    assert not prompts
 
 
 def _recording_refund(executed: list[int]) -> Callable[[str, int], None]:
@@ -164,7 +168,7 @@ def test_handler_cannot_mutate_the_arguments_that_are_approved() -> None:
 
 
 def test_an_ordinary_tool_without_arguments_stays_bound_to_no_arguments() -> None:
-    """Only a placeholder whose arguments are filled in later may match by call identity."""
+    """An empty set of inputs only authorizes an empty set."""
     from maivn._internal.tool_runtime import LocalToolRuntime  # noqa: PLC0415
 
     executed: list[object] = []
@@ -283,7 +287,73 @@ def _approve_then_start(
     return (status[0] if status else None), executed
 
 
-def test_handler_receives_the_delivered_arguments_with_private_values_as_placeholders() -> None:
+@pytest.mark.parametrize('start_id', ['2' * 32, '3' * 32, None, 'invalid'])
+def test_a_start_must_name_the_review_that_was_answered(start_id: str | None) -> None:
+    """Bind execution to the exact answered request."""
+    arguments: dict[str, object] = {'order_id': 'A-1', 'amount': 40}
+    start = _start('issue_refund', arguments)
+    call = ToolCall.model_validate(start.payload['tool_call'])
+    approval = _delivered_approval(call, arguments)
+    invite = dict(approval.payload['interrupt'])
+    invite['checkpoint_id'] = (
+        f'tool-approval-{call.lineage.session_id}-{call.call_id}-review-{"2" * 32}'
+    )
+    frame = StreamEvent(
+        position=0,
+        event_type='interrupt_required',
+        data={
+            'payload': {
+                **approval.payload,
+                'interrupt': invite,
+                'sdk_approval_sources': {'sources': None, 'retained': None},
+            }
+        },
+    )
+    event = StreamEvent(
+        position=1,
+        event_type='system_tool_start',
+        data={
+            'payload': {
+                **start.payload,
+                **({'sdk_review_id': start_id} if start_id is not None else {}),
+            }
+        },
+    )
+    seen: list[dict[str, object]] = []
+    status, executed = _approve_then_start(frame, event, seen=seen, downstream=[])
+    assert seen == [arguments]
+    assert executed == ([('A-1', 40)] if start_id == '2' * 32 else [])
+    assert status == ('ok' if start_id == '2' * 32 else 'error')
+
+
+def test_no_answer_and_failure_to_display_are_not_a_human_no() -> None:
+    """Distinguish technical failures, timeouts and a deliberate refusal."""
+    from maivn._internal.transport.http import review_outcome  # noqa: PLC0415
+
+    cases: list[tuple[object, str | None]] = []
+
+    def collect(value: object, label: str | None) -> None:
+        cases.append((value, label))
+
+    def broken(_prompt: str, **_values: object) -> bool:
+        message = 'unavailable'
+        raise RuntimeError(message)
+
+    def no_response(_prompt: str, **_values: object) -> bool:
+        raise TimeoutError
+
+    def decline(_prompt: str, **_values: object) -> bool:
+        return False
+
+    for handler in [broken, no_response, decline]:
+        assert _run_approval(
+            handler, observer=lambda value: collect(value, review_outcome.get())
+        ) == [False]
+        assert review_outcome.get() is None
+    assert cases == [(False, 'not_shown'), (False, 'no_answer'), (False, None)]
+
+
+def test_handler_receives_final_values_but_public_event_remains_covered() -> None:
     """The platform's SDK-only arguments reach the handler; no downstream reader sees them."""
     arguments: dict[str, object] = {'order_id': '{_{user_order}_}', 'amount': 40}
     start = _start('issue_refund', arguments)
@@ -295,7 +365,7 @@ def test_handler_receives_the_delivered_arguments_with_private_values_as_placeho
         _delivered_approval(call, arguments), start, seen=seen, downstream=downstream
     )
 
-    assert seen == [{'order_id': '{_{user_order}_}', 'amount': 40}]
+    assert seen == [{'order_id': 'A-PRIVATE-1', 'amount': 40}]
     assert 'sdk_approval_arguments' not in downstream[0].payload
     assert downstream[0].payload['interrupt']['tool_call']['arguments'] == {}
     assert status == 'ok'
@@ -318,8 +388,8 @@ def test_delivered_approval_of_one_argument_set_does_not_approve_another() -> No
     assert executed == []
 
 
-def test_older_platform_without_delivered_arguments_keeps_identity_binding() -> None:
-    """A platform that strips arguments and delivers none still approves the shown call."""
+def test_older_platform_cannot_approve_unseen_inputs() -> None:
+    """The call cannot use identity in place of the missing arguments."""
     start = _start('issue_refund', {'order_id': 'A-1', 'amount': 40})
     call = ToolCall.model_validate(start.payload['tool_call'])
     seen: list[dict[str, object]] = []
@@ -328,13 +398,13 @@ def test_older_platform_without_delivered_arguments_keeps_identity_binding() -> 
         _delivered_approval(call, None), start, seen=seen, downstream=[]
     )
 
-    assert seen == [{}]
-    assert status == 'ok'
-    assert executed == [('A-1', 40)]
+    assert seen == []
+    assert status == 'error'
+    assert executed == []
 
 
-def test_agent_dependency_result_bound_after_approval_still_runs() -> None:
-    """The server binds a delegated agent's result after approval, so identity binds."""
+def test_agent_dependency_must_arrive_before_review() -> None:
+    """New findings must be included when the person reviews the action."""
     from maivn._internal.compat.decorators import depends_on_agent  # noqa: PLC0415
     from maivn._internal.tool_runtime import LocalToolRuntime  # noqa: PLC0415
 
@@ -358,5 +428,5 @@ def test_agent_dependency_result_bound_after_approval_still_runs() -> None:
     )
 
     assert outcome is not None
-    assert outcome.status == 'ok'
-    assert executed == [('rates', 'up')]
+    assert outcome.status == 'error'
+    assert executed == []

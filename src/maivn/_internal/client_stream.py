@@ -9,13 +9,14 @@ import asyncio
 import copy
 import itertools
 import logging
+import re
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from http import HTTPStatus
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
+from uuid import uuid4
 
 from maivn_contracts.runtime import (
     BooleanInterruptResponse,
@@ -31,8 +32,10 @@ from pydantic import ValidationError
 from maivn._internal.api.async_stream import (
     close_async_iterator,
 )
+from maivn._internal.approval_groups import ActionReply, group_decision
 from maivn._internal.artifact_image_context import InvocationArtifactImages
 from maivn._internal.artifacts import ArtifactsClient
+from maivn._internal.choice_stream import CheckpointReply, InterruptFrame
 from maivn._internal.compat.decorators import (
     INTERRUPT_DEPENDENCIES_ATTR,
     InputHandler,
@@ -41,12 +44,15 @@ from maivn._internal.compat.decorators import (
 from maivn._internal.decisions.session import current_tool_session
 from maivn._internal.error_diagnostics import attach_error_diagnostics, diagnostic_facts
 from maivn._internal.errors import MaivnHTTPError
+from maivn._internal.live_choice import LiveChoice, approval_question, marked_choice
+from maivn._internal.local_action_review import LocalAction, accepts_review
 from maivn._internal.models import (
     JsonObject,
     RunOptions,
     StreamEvent,
     tool_card_id,
 )
+from maivn._internal.own_vault import current_run_documents
 from maivn._internal.private_placeholders import (
     rebase_private_restorations,
     resolve_private_placeholders_with_restorations,
@@ -61,6 +67,7 @@ from maivn._internal.tool_authority import (
 from maivn._internal.tool_files import intake_generated_file_outcome
 from maivn._internal.tool_runtime import HookFiring, LocalToolRuntime, collect_interrupt_value
 from maivn._internal.tracing import sdk_operation
+from maivn._internal.transport.http import review_outcome
 from maivn._internal.wire import (
     TOOL_RESULT_BATCH_PATH,
 )
@@ -74,6 +81,7 @@ if TYPE_CHECKING:
     from maivn_contracts.tools import ToolOutcomeVariant
 
     from maivn._internal.models import ToolMetadata
+    from maivn._internal.own_vault import RunDocuments
     from maivn._internal.private_artifacts import PrivateArtifactsClient
     from maivn._internal.transport.http import HttpJsonClient
 
@@ -92,6 +100,8 @@ _LATE_TOOL_RESULT_REJECTIONS = frozenset(
         (HTTPStatus.NOT_FOUND, 'unknown_tool_call'),
     }
 )
+# The most results the platform takes in one request.
+_MAX_RESULTS_PER_POST = 256
 _ORCHESTRATOR_ASSISTANT_ID = 'orchestrator_agent'
 
 
@@ -298,6 +308,7 @@ class _LocalToolCalls:
         """Run one local tool and emit its callbacks and completion in order."""
         started = False
         completed_call: ToolCall | None = None
+        document_file_handled = False
         card_id = tool_card_id(event.payload)
         hook_ordinal = itertools.count()
 
@@ -310,6 +321,26 @@ class _LocalToolCalls:
                     ordinal=next(hook_ordinal),
                 )
             )
+
+        async def admit_document_file(
+            call: ToolCall, local: ToolOutcomeVariant
+        ) -> ToolOutcomeVariant:
+            nonlocal document_file_handled
+            # The runtime admits only document-origin inputs here. Other private
+            # sources stay ineligible even when the customer has enabled this feature.
+            result = await intake_generated_file_outcome(
+                session_id=self._session_id,
+                tool_call=call,
+                tool=self._tool_runtime.metadata_for_call(call),
+                private_data_keys=(),
+                local_sources=self._tool_runtime.take_generated_file_sources(call),
+                outcome=local,
+                http=self._http,
+                document_values_used=True,
+                run_documents=self._tool_runtime.documents,
+            )
+            document_file_handled = True
+            return result
 
         def report_started(tool_call: object) -> None:
             nonlocal started
@@ -350,19 +381,22 @@ class _LocalToolCalls:
             self._images.activate(),
         ):
             tool_session = current_tool_session.set(self._session_id)
+            run_documents = current_run_documents.set(self._tool_runtime.documents)
             try:
                 outcome = await self._tool_runtime.outcome_for_event(
                     event,
                     on_started=report_started,
                     on_completed=report_completed,
                     on_hook=report_hook,
+                    admit_document_file=admit_document_file,
                 )
             finally:
+                current_run_documents.reset(run_documents)
                 current_tool_session.reset(tool_session)
         if outcome is None:
             emit(event)
             return None
-        if completed_call is not None:
+        if completed_call is not None and not document_file_handled:
             outcome = await intake_generated_file_outcome(
                 session_id=self._session_id,
                 tool_call=completed_call,
@@ -372,7 +406,10 @@ class _LocalToolCalls:
                 outcome=outcome,
                 http=self._http,
                 private_publisher=self._private_publisher,
+                document_values_used=self._tool_runtime.document_values_used,
+                run_documents=self._tool_runtime.documents,
             )
+            self._tool_runtime.finish_generated_result(completed_call, outcome)
         self._images.register(outcome.artifact_refs or ())
         emit(_local_completion_event(event, outcome))
         return outcome
@@ -389,6 +426,19 @@ class _LocalToolCalls:
                 round((time.perf_counter() - started) * 1000),
             )
             return
+        for start in range(0, len(outcomes), _MAX_RESULTS_PER_POST):
+            await self._post(outcomes[start : start + _MAX_RESULTS_PER_POST])
+        logger.debug(
+            'Submitted SDK tool result batch: session_id=%s task_count=%d '
+            'outcome_count=%d duration_ms=%d',
+            self._session_id,
+            len(tasks),
+            len(outcomes),
+            round((time.perf_counter() - started) * 1000),
+        )
+
+    async def _post(self, outcomes: Sequence[ToolOutcomeVariant]) -> None:
+        """Send one group. A late one is dropped; any other refusal ends the stream."""
         try:
             await self._http.post(
                 TOOL_RESULT_BATCH_PATH.format(session_id=self._session_id),
@@ -401,26 +451,14 @@ class _LocalToolCalls:
         except MaivnHTTPError as exc:
             if (exc.status_code, exc.code) not in _LATE_TOOL_RESULT_REJECTIONS:
                 raise
-            # The run moved on without this result (usually the tool outran
-            # tool_execution_timeout); it still finishes server-side, so keep
-            # reading the stream rather than losing the answer.
+            # A late reply does not tell us which other results were accepted.
             logger.warning(
-                'SDK tool result arrived after the run stopped waiting for it and was '
-                'discarded: session_id=%s code=%s outcome_count=%d. The tool likely '
-                'outran tool_execution_timeout; the run continues without it.',
+                'The run stopped waiting for one or more SDK tool results. '
+                'Continuing the event stream. session_id=%s code=%s batch_size=%d',
                 self._session_id,
                 exc.code,
                 len(outcomes),
             )
-            return
-        logger.debug(
-            'Submitted SDK tool result batch: session_id=%s task_count=%d '
-            'outcome_count=%d duration_ms=%d',
-            self._session_id,
-            len(tasks),
-            len(outcomes),
-            round((time.perf_counter() - started) * 1000),
-        )
 
 
 async def stream_with_local_tools(  # noqa: C901, PLR0913, PLR0915 - coordinated lifecycle pump.
@@ -459,7 +497,7 @@ async def stream_with_local_tools(  # noqa: C901, PLR0913, PLR0915 - coordinated
     transport_reader: asyncio.Task[None] | None = None
     reader_started = False
     reader_closing = False
-    reader_cancelled_for_capacity = False
+    reader_stopped = False
     closing = False
 
     def fail_delivery(failure: BaseException) -> None:
@@ -467,17 +505,21 @@ async def stream_with_local_tools(  # noqa: C901, PLR0913, PLR0915 - coordinated
             delivery.fail(failure)
 
     def queue_event(event: StreamEvent) -> None:
-        nonlocal reader_cancelled_for_capacity
         if delivery.overflowed or delivery.offer(event):
             return
         # A local callback can fill the buffer while the transport is waiting
-        # for the next frame. Interrupt only the read, never the tool batch.
+        # for the next frame.
+        stop_reader()
+
+    def stop_reader() -> None:
+        """Interrupt only the read, never a tool batch."""
+        nonlocal reader_stopped
         if (
             transport_reader is not None
             and not reader_closing
             and transport_reader is not asyncio.current_task()
         ):
-            reader_cancelled_for_capacity = transport_reader.cancel()
+            reader_stopped = transport_reader.cancel()
 
     def settle_batch(task: asyncio.Task[None]) -> None:
         pending_batches.discard(task)
@@ -487,6 +529,8 @@ async def stream_with_local_tools(  # noqa: C901, PLR0913, PLR0915 - coordinated
             failure = exc
         if failure is not None:
             fail_delivery(failure)
+            # The run waits for these results, so its stream has nothing more to give.
+            stop_reader()
 
     def flush_layer() -> None:
         if not pending_outcomes:
@@ -533,7 +577,7 @@ async def stream_with_local_tools(  # noqa: C901, PLR0913, PLR0915 - coordinated
                 await read_events()
             except asyncio.CancelledError as exc:
                 fail_delivery(exc)
-                if not reader_cancelled_for_capacity:
+                if not reader_stopped:
                     raise
             except Exception as exc:  # noqa: BLE001 - preserve read failures.
                 fail_delivery(exc)
@@ -563,7 +607,7 @@ async def stream_with_local_tools(  # noqa: C901, PLR0913, PLR0915 - coordinated
                         await asyncio.gather(*pending_batches, return_exceptions=True)
                 finally:
                     transport_reader = None
-                    if not (reader.done() or reader_cancelled_for_capacity or reader_closing):
+                    if not (reader.done() or reader_stopped or reader_closing):
                         reader.cancel()
                     try:
                         await cancel_pending_tools()
@@ -621,7 +665,11 @@ def _interrupt_dependency_for(
             return None
         for candidate in cast('list[object]', raw):
             if isinstance(candidate, InterruptDependency) and candidate.arg_name == arg_name:
-                return candidate
+                if candidate.approval:
+                    return None
+                # The server declares choices as a string enum. Keep the local tool's
+                # scalar annotation intact when collecting a response for the wire.
+                return replace(candidate, input_type='choice') if candidate.choices else candidate
     return None
 
 
@@ -672,6 +720,7 @@ async def hydrated_client_events(
     *,
     private_data: Mapping[object, object] | None,
     session_id: str | None = None,
+    documents: RunDocuments | None = None,
 ) -> AsyncIterator[StreamEvent]:
     """Restore private values in what the caller reads, never in what the server keeps.
 
@@ -695,7 +744,12 @@ async def hydrated_client_events(
                 facts.pop('error_code', None)
                 identity.update(facts)
                 identity['session_id'] = session_id
-            yield hydrated_client_event(event, values) if values else event
+            known = (
+                {**documents.values, **values}
+                if documents is not None and await documents.open_for(event_content(event))
+                else values
+            )
+            yield hydrated_client_event(event, known) if known else event
     except (Exception, asyncio.CancelledError) as exc:
         if session_id is not None:
             attach_error_diagnostics(
@@ -721,6 +775,11 @@ async def telemetry_client_events(
             yield event
     finally:
         await close_async_iterator(events)
+
+
+def event_content(event: StreamEvent) -> list[object]:
+    """Return everything of an event that hydration fills in."""
+    return [event.data, event.compat_payload]
 
 
 def hydrated_client_event(
@@ -785,44 +844,185 @@ def _without_sdk_approval_arguments(
     if not isinstance(raw_payload, dict):
         return event, None
     payload = cast('dict[str, object]', raw_payload)
-    if SDK_APPROVAL_ARGUMENTS_KEY not in payload:
+    private_keys = {SDK_APPROVAL_ARGUMENTS_KEY, 'sdk_approval_sources'}
+    if private_keys.isdisjoint(payload):
         return event, None
-    visible = {key: value for key, value in payload.items() if key != SDK_APPROVAL_ARGUMENTS_KEY}
-    delivered = payload[SDK_APPROVAL_ARGUMENTS_KEY]
+    visible = {key: value for key, value in payload.items() if key not in private_keys}
+    delivered = payload.get(SDK_APPROVAL_ARGUMENTS_KEY)
     stripped = event.model_copy(update={'data': {**event.data, 'payload': visible}})
     if not isinstance(delivered, dict):
         return stripped, None
     return stripped, cast('dict[str, object]', delivered)
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True, repr=False)
+class StudioDecision:
+    """A local receipt, consumed inside this SDK. Never serialized with the answer."""
+
+    review_id: str
+    choice: str | None = None
+
+    def resolve(
+        self, pending: PendingToolApproval | None, surface: str
+    ) -> bool | SingleChoiceInterruptResponse:
+        """Only the process which presented this review may apply the decision."""
+        if surface != 'studio' or pending is None:
+            raise ValueError(_UNAVAILABLE)
+        return pending.decision(self)
+
+
+@dataclass(slots=True, repr=False)
 class PendingToolApproval:
-    """One local call whose approval another surface collects and submits."""
+    """A live view of one prepared call. No values or receipt enter event history."""
 
     tool_runtime: LocalToolRuntime
     call: ToolCall
     arguments_delivered: bool
-    # Yes answers sent and not refused; the consent stands while one of them does.
+    choice: LiveChoice | None = None
     submitted: int = 0
+    _action: LocalAction | None = None
+    _receipt: str | None = None
+    _closed: bool = False
+    _loading: bool = False
 
-    def record(self) -> str:
-        """Let this one call run, and return the key that takes the consent back."""
+    async def open_review(self) -> dict[str, object]:
+        """Return a detached view. A reload must not resolve the inputs again."""
+        if self._closed or self._loading or self.submitted:
+            raise ValueError(_UNAVAILABLE)
+        if self._action is None:
+            self._loading = True
+            try:
+                action = await self.tool_runtime.review_action(
+                    self.call, selection=self.choice.question if self.choice is not None else None
+                )
+                if (
+                    action is None
+                    or self._closed
+                    or self.tool_runtime.begin_action(action, conditional=False) is None
+                ):
+                    raise ValueError(_UNAVAILABLE)
+                self._action = action
+                self._receipt = uuid4().hex
+            finally:
+                self._loading = False
+        action = self._action
+        view: dict[str, object] = {
+            'review_id': self._receipt,
+            'tool': action.tool.name,
+            'arguments': dict(action.shown()),
+        }
+        if self.choice is not None:
+            question = self.choice.question
+            view['choice'] = {'labels': list(question.choices), 'approve': question.approval_choice}
+        return view
+
+    def decision(self, response: StudioDecision) -> bool | SingleChoiceInterruptResponse:
+        """Exchange the exact local caption for a one-use platform reply, or refuse."""
+        if (
+            self._action is None
+            or self._closed
+            or self._loading
+            or self.submitted
+            or not self._receipt
+            or self._receipt != response.review_id
+        ):
+            raise ValueError(_UNAVAILABLE)
+        if self.choice is None:
+            if response.choice is not None:
+                raise ValueError(_UNAVAILABLE)
+            return True
+        question = self.choice.question
+        if (
+            type(response.choice) is not str
+            or response.choice not in question.choices
+            or marked_choice(self._action.tool) is not question
+            or self._action.shown().get(question.arg_name) != question.approval_choice
+        ):
+            raise ValueError(_UNAVAILABLE)
+        if response.choice != question.approval_choice:
+            return False
+        return SingleChoiceInterruptResponse(kind='single_choice', value=self.choice.receipt)
+
+    def record_answer(
+        self, decision: StudioDecision | None, answer: InterruptResponse, covered: InterruptResponse
+    ) -> str | None:
+        """Keep a plain refusal available without granting anything to an unrelated reply."""
+        if isinstance(answer, BooleanInterruptResponse) and not answer.value:
+            return None
+        if self.choice is not None:
+            if decision is None or not isinstance(answer, SingleChoiceInterruptResponse):
+                raise ValueError(_UNAVAILABLE)
+        elif not isinstance(answer, BooleanInterruptResponse):
+            return None
+        if covered != answer:
+            raise ValueError(_UNAVAILABLE)
+        return self.record(decision.review_id if decision else None)
+
+    def record(self, receipt: str | None = None) -> str:
+        """Register before sending the answer because dispatch may start first."""
+        if self._closed or self._loading:
+            raise ValueError(_UNAVAILABLE)
+        if self._action is not None:
+            if not receipt or self._receipt != receipt or self.submitted:
+                raise ValueError(_UNAVAILABLE)
+            key = self.tool_runtime.answer_action(self._action, approved=True)
+            if not key:
+                raise ValueError(_UNAVAILABLE)
+        else:
+            # The old Studio question is sufficient only for a literal no-input call.
+            if receipt is not None or self.call._review_id or self.arguments_delivered:  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+                raise ValueError(_UNAVAILABLE)
+            key = self.tool_runtime.record_tool_approval(self.call)
+            if not key:
+                raise ValueError(_UNAVAILABLE)
         self.submitted += 1
-        return self.tool_runtime.record_tool_approval(
-            self.call, arguments_delivered=self.arguments_delivered
-        )
+        return key
 
     def withdraw(self, key: str) -> None:
-        """Take back consent the platform did not accept, unless another Yes stands."""
+        """Allow a refused submission to be retried with the same displayed inputs."""
         self.submitted -= 1
         if self.submitted == 0:
             self.tool_runtime.withdraw_tool_approval(key)
+            if self._action is not None:
+                self.tool_runtime.close_action(self._action)
+                if (
+                    not self._closed
+                    and self.tool_runtime.begin_action(self._action, conditional=False) is None
+                ):
+                    self._closed = True
+
+    def close(self, *, declined: bool = False) -> None:
+        """Drop the local preview and release an unspent reservation."""
+        self._closed = True
+        if self._action is not None:
+            if declined:
+                self.tool_runtime.answer_action(self._action, approved=False)
+            self.tool_runtime.close_action(self._action)
+        self._receipt = None
+
+
+_UNAVAILABLE = 'This action needs a current local review.'
 
 
 def _is_tool_approval(interrupt: Mapping[str, object]) -> bool:
     return interrupt.get('argument_name', interrupt.get('arg_name')) == (
         '__tool_approval__'
     ) and str(interrupt.get('checkpoint_id')).startswith('tool-approval-')
+
+
+def _read_review_id(interrupt: Mapping[str, object], call: ToolCall) -> bool:
+    """Bind each answer to the specific attempt being reviewed."""
+    identity = interrupt.get('checkpoint_id')
+    prior = f'tool-approval-{call.lineage.session_id}-{call.call_id}'
+    if identity == prior:
+        return True
+    if not isinstance(identity, str) or not identity.startswith(prior + '-review-'):
+        return False
+    suffix = identity.removeprefix(prior + '-review-')
+    if not re.fullmatch(r'[0-9a-f]{32}', suffix):
+        return False
+    call._review_id = suffix  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    return True
 
 
 def _approval_request(
@@ -836,7 +1036,10 @@ def _approval_request(
     it can never authorize a different callable.
     """
     tool = next((tool for tool in tools if tool.name == interrupt.get('tool_name')), None)
-    if tool is None or registration_safety_labels(tool.metadata).approval_policy != 'ask':
+    if tool is None or (
+        registration_safety_labels(tool.metadata).approval_policy != 'ask'
+        and marked_choice(tool) is None
+    ):
         return None
     raw_call = interrupt.get('tool_call')
     try:
@@ -852,8 +1055,7 @@ def _approval_request(
         or call.spec_ref.tool_id != tool.name
         or call.spec_ref.version != 'v1'
         or call.lineage.session_id != interrupt.get('session_id')
-        or interrupt.get('checkpoint_id')
-        != f'tool-approval-{call.lineage.session_id}-{call.call_id}'
+        or not _read_review_id(interrupt, call)
     ):
         return None
     return tool, call
@@ -869,27 +1071,315 @@ def _warn_nobody_can_approve(tool: ToolMetadata) -> None:
 
 def _remember_studio_approval(
     client: Client,
-    interrupt: Mapping[str, object] | None,
+    frame: InterruptFrame | None,
     tools: Sequence[ToolMetadata],
-    arguments: Mapping[str, object] | None,
     tool_runtime: LocalToolRuntime | None,
-) -> tuple[str, str] | None:
-    """Remember a call Studio is about to ask about, so its Yes counts here too."""
-    if interrupt is None or tool_runtime is None or not _is_tool_approval(interrupt):
+) -> tuple[tuple[str, str], PendingToolApproval] | None:
+    """Keep routing data in this process while Studio can still open the question."""
+    if frame is None or tool_runtime is None or not _is_tool_approval(frame.question):
         return None
-    request = _approval_request(interrupt, tools, arguments)
+    interrupt = frame.question
+    request = _approval_request(interrupt, tools, frame.private)
     if request is None:
         return None
+    tool, original = request
+    routing = frame.routing
+    choice = None
+    if (question := marked_choice(tool)) is not None:
+        offer = _live_offer(frame, question)
+        if offer is None or not original._review_id:  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+            return None
+        choice, routing = offer
+    call = _review_call(original, routing)
+    if call is None or (call._review_id and (frame.private is None or frame.routing is None)):  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        return None
     key = (str(interrupt.get('thread_id')), str(interrupt.get('checkpoint_id')))
-    client._pending_tool_approvals[key] = PendingToolApproval(  # noqa: SLF001 # pyright: ignore[reportPrivateUsage]
-        tool_runtime, request[1], arguments_delivered=arguments is not None
+    pending = PendingToolApproval(
+        tool_runtime, call, arguments_delivered=frame.private is not None, choice=choice
     )
-    return key
+    owners = client._pending_tool_approvals  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    if key in owners:
+        return None
+    owners[key] = pending
+    return key, pending
 
 
-def _forget_studio_approvals(client: Client, keys: Sequence[tuple[str, str]]) -> None:
-    for key in keys:
-        client._pending_tool_approvals.pop(key, None)  # noqa: SLF001 # pyright: ignore[reportPrivateUsage]
+def _forget_studio_approvals(
+    client: Client, owned: Sequence[tuple[tuple[str, str], PendingToolApproval]]
+) -> None:
+    for key, pending in owned:
+        owners = client._pending_tool_approvals  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+        if owners.get(key) is pending:
+            owners.pop(key).close()
+
+
+def _note_question(
+    tool_runtime: LocalToolRuntime | None, interrupt: Mapping[str, object] | None
+) -> None:
+    if tool_runtime is not None and tool_runtime.documents is not None:
+        tool_runtime.documents.note_question(interrupt)
+
+
+async def _answer_detail(
+    frame: InterruptFrame,
+    client: Client,
+    tools: Sequence[ToolMetadata],
+    options: RunOptions,
+    dependency: InterruptDependency | None,
+) -> None:
+    if dependency is None or not frame.accepts_detail(options, tools):
+        return
+    question = frame.question
+    value = await collect_interrupt_value(dependency, tool_name=str(question['tool_name']))
+    accepted = await client.asubmit_interrupt_response(
+        str(question['thread_id']),
+        str(question['checkpoint_id']),
+        answer=CheckpointReply(interrupt_response(value), options.user_id),
+        responded_by=options.user_id,
+        surface='sdk',
+    )
+    if accepted.thread_id != question['thread_id'] or accepted.session_id != question['session_id']:
+        message = 'The answer did not resume the requested run.'
+        raise ValueError(message)
+
+
+def _review_call(call: ToolCall, routing: object) -> ToolCall | None:
+    """Only the local review may read these references or prior values."""
+    if routing is None:
+        return call
+    if not isinstance(routing, dict):
+        return None
+    parts = cast('dict[str,object]', routing)
+    if set(parts) not in ({'sources', 'retained'}, {'sources', 'retained', 'conditional'}):
+        return None
+    sources = parts['sources']
+    if sources is not None and not isinstance(sources, dict):
+        return None
+    try:
+        bound = ToolCall.model_validate(
+            {**call.model_dump(mode='json'), 'retained_dependencies': parts['retained']}
+        )
+    except ValidationError:
+        return None
+    bound._review_id = call._review_id  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    bound._dependency_sources = cast('dict[str,dict[str,str|None]]|None', sources)  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    return bound
+
+
+async def _present_action(
+    action: LocalAction,
+    runtime: LocalToolRuntime,
+    call: ToolCall,
+    *,
+    conditional: bool,
+    choice: LiveChoice | None,
+) -> tuple[str | None, Literal['no_answer', 'not_shown'] | None]:
+    """Reserve once and distinguish an explicit refusal from a failed or unanswered prompt."""
+    automatic = runtime.begin_action(action, conditional=conditional)
+    if automatic is None:
+        return None, 'not_shown'
+    try:
+        if choice is not None:
+            value = await choice.choose(action, call.call_id)
+            if value is None:
+                return None, 'not_shown'
+        elif automatic:
+            value = True
+        else:
+            tool = action.tool
+            question = approval_question(tool)
+            prompt = (
+                question.prompt if question is not None and question.prompt else APPROVAL_PROMPT
+            )
+            dependency = InterruptDependency(
+                arg_name='__tool_approval__',
+                input_handler=cast('InputHandler', tool.metadata.get('approval_handler')),
+                prompt=prompt,
+                input_type='boolean',
+            )
+            value = await collect_interrupt_value(
+                dependency,
+                tool_name=tool.name,
+                prompt_override=prompt,
+                handler_context={
+                    'tool_name': tool.name,
+                    'arguments': action.shown(),
+                    'call_id': call.call_id,
+                },
+            )
+    except (EOFError, TimeoutError):
+        return None, 'no_answer'
+    except Exception:  # noqa: BLE001 - a failed presentation is never a human decision.
+        return None, 'not_shown'
+    else:
+        key = runtime.answer_action(action, approved=value is True)
+        if (value is True and key is not None) or value is False:
+            return key, None
+        return None, 'not_shown'
+    finally:
+        runtime.close_action(action)
+
+
+def _live_offer(
+    frame: InterruptFrame, question: InterruptDependency
+) -> tuple[LiveChoice, dict[str, object]] | None:
+    if not isinstance(frame.routing, dict) or not accepts_review(question.input_handler):
+        return None
+    terms = dict(cast('dict[str,object]', frame.routing))
+    choice = LiveChoice.read(question, terms.pop('selection', None))
+    if (
+        choice is None
+        or set(terms) != {'retained', 'sources'}
+        or frame.question.get('response_schema')
+        != {'anyOf': [{'const': False}, {'type': 'string', 'format': 'uuid'}]}
+    ):
+        return None
+    return choice, terms
+
+
+async def _local_decision(
+    frame: InterruptFrame,
+    request: tuple[ToolMetadata, ToolCall],
+    runtime: LocalToolRuntime,
+    *,
+    attached: bool,
+) -> ActionReply:
+    tool, approval_call = request
+    routing = frame.routing
+    versioned = approval_call._review_id is not None  # noqa: SLF001  # pyright: ignore[reportPrivateUsage]
+    if versioned and (routing is None or frame.private is None):
+        return ActionReply()
+    if isinstance(routing, dict) and 'group' in routing:
+        if not attached or not versioned:
+            return ActionReply()
+        return await group_decision(frame, approval_call, runtime)
+    return await _individual_decision(
+        frame, tool, approval_call, runtime, negotiated=attached and versioned
+    )
+
+
+async def _individual_decision(
+    frame: InterruptFrame,
+    tool: ToolMetadata,
+    approval_call: ToolCall,
+    runtime: LocalToolRuntime,
+    *,
+    negotiated: bool,
+) -> ActionReply:
+    routing = frame.routing
+    question = marked_choice(tool)
+    choice = None
+    if question is not None:
+        offer = _live_offer(frame, question) if negotiated else None
+        if offer is None:
+            return ActionReply()
+        choice, routing = offer
+    elif nobody_can_approve(tool.metadata):
+        _warn_nobody_can_approve(tool)
+        return ActionReply()
+    elif not accepts_review(tool.metadata.get('approval_handler')):
+        return ActionReply()
+    call = _review_call(approval_call, routing)
+    action = await runtime.review_action(call, selection=question) if call is not None else None
+    if action is None:
+        return ActionReply()
+    conditional = (
+        negotiated
+        and choice is None
+        and isinstance(routing, dict)
+        and cast('dict[str,object]', routing).get('conditional') is True
+    )
+    key, reason = await _present_action(
+        action,
+        runtime,
+        approval_call,
+        conditional=conditional,
+        choice=choice,
+    )
+    result: object = key is not None
+    if key is not None and choice is not None:
+        result = SingleChoiceInterruptResponse(kind='single_choice', value=choice.receipt)
+    return ActionReply((key,) if key is not None else (), reason, result)
+
+
+async def _answer_approval(
+    frame: InterruptFrame,
+    client: Client,
+    tools: Sequence[ToolMetadata],
+    options: RunOptions,
+    tool_runtime: LocalToolRuntime | None,
+) -> None:
+    """Submit a local decision, withdrawing its grant if delivery fails."""
+    request = _approval_request(frame.question, tools, frame.private)
+    if request is None:
+        return
+    runtime = tool_runtime or LocalToolRuntime(tools, private_data=None)
+    decision = await _local_decision(frame, request, runtime, attached=tool_runtime is not None)
+    token = review_outcome.set(decision.reason)
+    try:
+        await client.asubmit_interrupt_response(
+            str(frame.question['thread_id']),
+            str(frame.question['checkpoint_id']),
+            answer=decision.answer,
+            responded_by=options.user_id,
+            surface='sdk',
+        )
+    except BaseException:
+        for key in decision.keys:
+            runtime.withdraw_tool_approval(key)
+        raise
+    finally:
+        review_outcome.reset(token)
+
+
+async def _resolve_question(
+    frame: InterruptFrame,
+    client: Client,
+    tools: Sequence[ToolMetadata],
+    options: RunOptions,
+    tool_runtime: LocalToolRuntime | None,
+) -> None:
+    interrupt = frame.question
+    tool_name = interrupt.get('tool_name')
+    arg_name = interrupt.get('argument_name', interrupt.get('arg_name'))
+    thread_id = interrupt.get('thread_id')
+    checkpoint_id = interrupt.get('checkpoint_id')
+    if not all(
+        isinstance(value, str) and value
+        for value in (tool_name, arg_name, thread_id, checkpoint_id)
+    ):
+        return
+    approval = _is_tool_approval(interrupt)
+    dependency = _interrupt_dependency_for(
+        tools,
+        tool_name=cast('str', tool_name),
+        arg_name=cast('str', arg_name),
+    )
+    if (dependency is not None and dependency.approval_choice is not None) or str(
+        checkpoint_id
+    ).startswith('tool-choice-'):
+        await frame.review(dependency, client, options, tool_runtime)
+        return
+    if frame.scoped:
+        await _answer_detail(frame, client, tools, options, dependency)
+        return
+    if approval:
+        await _answer_approval(frame, client, tools, options, tool_runtime)
+        return
+    if dependency is None:
+        return
+    raw_question = interrupt.get('question')
+    question = raw_question if isinstance(raw_question, str) and raw_question else None
+    response = await collect_interrupt_value(
+        dependency, tool_name=cast('str', tool_name), prompt_override=question
+    )
+    await client.asubmit_interrupt_response(
+        cast('str', thread_id),
+        cast('str', checkpoint_id),
+        answer=response,
+        responded_by=options.user_id,
+        surface='sdk',
+    )
 
 
 async def resolve_canonical_tool_interrupts(
@@ -902,89 +1392,31 @@ async def resolve_canonical_tool_interrupts(
 ) -> AsyncIterator[StreamEvent]:
     """Resolve canonical tool-argument checkpoints while retaining the invoke stream."""
     in_studio = (options.origin or '').casefold() == 'studio'
-    awaited_in_studio: list[tuple[str, str]] = []
+    awaited_in_studio: list[tuple[tuple[str, str], PendingToolApproval]] = []
     try:
         async for arrived in events:
             event, approval_arguments = _without_sdk_approval_arguments(arrived)
             interrupt = _canonical_interrupt(event, kind='tool_argument')
-            # Before the event is yielded: Studio may answer as soon as it sees the question.
-            if in_studio and (
-                key := _remember_studio_approval(
-                    client, interrupt, tools, approval_arguments, tool_runtime
+            frame = (
+                None
+                if interrupt is None
+                else InterruptFrame(
+                    copy.deepcopy(interrupt),
+                    copy.deepcopy(approval_arguments),
+                    event.event_type,
+                    copy.deepcopy(arrived.payload.get('sdk_approval_sources')),
                 )
-            ):
+            )
+            if frame is not None and not frame.can_publish():
+                continue
+            # Before the event is yielded: Studio may answer as soon as it sees the question.
+            # Before hydration, while the choices still read as the platform wrote them.
+            _note_question(tool_runtime, interrupt)
+            if in_studio and (key := _remember_studio_approval(client, frame, tools, tool_runtime)):
                 awaited_in_studio.append(key)
             yield event
-            if interrupt is None or in_studio:
-                continue
-            tool_name = interrupt.get('tool_name')
-            arg_name = interrupt.get('argument_name', interrupt.get('arg_name'))
-            thread_id = interrupt.get('thread_id')
-            checkpoint_id = interrupt.get('checkpoint_id')
-            if not all(
-                isinstance(value, str) and value
-                for value in (tool_name, arg_name, thread_id, checkpoint_id)
-            ):
-                continue
-            approval = _is_tool_approval(interrupt)
-            dependency = _interrupt_dependency_for(
-                tools,
-                tool_name=cast('str', tool_name),
-                arg_name=cast('str', arg_name),
-            )
-            approval_call: ToolCall | None = None
-            if approval:
-                request = _approval_request(interrupt, tools, approval_arguments)
-                if request is None:
-                    continue
-                tool, approval_call = request
-                if nobody_can_approve(tool.metadata):
-                    _warn_nobody_can_approve(tool)
-                    await client.asubmit_interrupt_response(
-                        cast('str', thread_id),
-                        cast('str', checkpoint_id),
-                        answer=False,
-                        responded_by=options.user_id,
-                        surface='sdk',
-                    )
-                    continue
-                dependency = InterruptDependency(
-                    arg_name='__tool_approval__',
-                    input_handler=cast('InputHandler', tool.metadata['approval_handler']),
-                    prompt=APPROVAL_PROMPT,
-                    input_type='boolean',
-                )
-            if dependency is None:
-                continue
-            raw_question = interrupt.get('question')
-            question = raw_question if isinstance(raw_question, str) and raw_question else None
-            answer = await collect_interrupt_value(
-                dependency,
-                tool_name=cast('str', tool_name),
-                prompt_override=APPROVAL_PROMPT if approval else question,
-                handler_context=(
-                    {
-                        'tool_name': approval_call.spec_ref.tool_id,
-                        # A read-only deep copy: the handler cannot change what is
-                        # approved or executed.
-                        'arguments': MappingProxyType(copy.deepcopy(approval_call.arguments)),
-                        'call_id': approval_call.call_id,
-                    }
-                    if approval_call is not None
-                    else None
-                ),
-            )
-            if approval_call is not None and answer is True and tool_runtime is not None:
-                tool_runtime.record_tool_approval(
-                    approval_call, arguments_delivered=approval_arguments is not None
-                )
-            await client.asubmit_interrupt_response(
-                cast('str', thread_id),
-                cast('str', checkpoint_id),
-                answer=answer,
-                responded_by=options.user_id,
-                surface='sdk',
-            )
+            if frame is not None and not in_studio:
+                await _resolve_question(frame, client, tools, options, tool_runtime)
     finally:
         _forget_studio_approvals(client, awaited_in_studio)
         await close_async_iterator(events)

@@ -27,6 +27,8 @@ from maivn_contracts.tools import (
 from pydantic import ValidationError
 
 from maivn._internal.errors import MaivnHTTPError
+from maivn._internal.own_generated_files import generated_preview
+from maivn._internal.own_vault import DocumentFileRefusedError
 from maivn._internal.private_artifacts import PrivateArtifactError
 from maivn.files import editable_source_archive
 
@@ -38,6 +40,7 @@ if TYPE_CHECKING:
     from maivn_contracts.tools import ToolCall
 
     from maivn._internal.models import ToolMetadata
+    from maivn._internal.own_vault import RunDocuments
     from maivn._internal.private_artifacts import PrivateArtifactsClient
     from maivn._internal.transport.http import HttpJsonClient
 
@@ -56,10 +59,34 @@ async def intake_generated_file_outcome(  # noqa: PLR0913 - exact invocation bou
     http: HttpJsonClient,
     private_publisher: PrivateArtifactsClient | None = None,
     local_sources: tuple[bytes | None, ...] = (),
+    document_values_used: bool = False,
+    run_documents: RunDocuments | None = None,
 ) -> ToolOutcomeVariant:
     """Admit a declared local file and return a path-free tool outcome."""
-    if not isinstance(outcome, OkToolOutcome) or not _declares_generated_file(tool):
+    if not isinstance(outcome, OkToolOutcome) or not declares_generated_file(tool):
         return outcome
+    if document_values_used:
+        if (
+            run_documents is not None
+            and run_documents.generated_files.enabled
+            and not private_data_keys
+        ):
+            document_result = await _intake_own_generated(
+                session_id=session_id,
+                tool_call=tool_call,
+                tool=tool,
+                outcome=outcome,
+                http=http,
+                documents=run_documents,
+                local_sources=local_sources,
+            )
+        else:
+            document_result = _intake_error(
+                outcome,
+                code=DocumentFileRefusedError.sdk_error_code,
+                message=DocumentFileRefusedError.message,
+            )
+        return document_result
     if private_data_keys:
         if private_publisher is not None:
             return await _intake_private_outcome(
@@ -97,6 +124,87 @@ async def intake_generated_file_outcome(  # noqa: PLR0913 - exact invocation bou
         output_index=0,
         private_publisher=private_publisher,
         local_sources=local_sources,
+    )
+
+
+async def _intake_own_generated(  # noqa: PLR0913 - explicit call and local custody facts.
+    *,
+    session_id: str,
+    tool_call: ToolCall,
+    tool: ToolMetadata | None,
+    outcome: OkToolOutcome,
+    http: HttpJsonClient,
+    documents: RunDocuments,
+    local_sources: tuple[bytes | None, ...],
+) -> ToolOutcomeVariant:
+    refs = list(outcome.artifact_refs or ())
+    results: list[dict[str, str]] = []
+    try:
+        scoped_http = documents.generated_file_http(http)
+        cover = await documents.generated_file_mask()
+        files = (
+            GeneratedFiles.model_validate(outcome.result).files
+            if _declared_file_kind(tool) == 'generated_files'
+            else (GeneratedFile.model_validate(outcome.result),)
+        )
+        # Validate every local preview before publishing the first slot.
+        candidates: list[tuple[GeneratedFile, bytes, bytes, str]] = []
+        batch_bytes = 0
+        for index, generated in enumerate(files):
+            if (
+                generated.content_base64 is not None
+                or generated.expected_base is not None
+                or generated.private_expected_base is not None
+            ):
+                _invalid_file()
+            path = _authorized_generated_file_path(tool, generated)
+            with _open_verified_file(generated, path=path) as stream:
+                original = stream.read(_MAX_LOCAL_GENERATED_FILE_BYTES + 1)
+            source = local_sources[index] if index < len(local_sources) else None
+            if source is None:
+                source = editable_source_archive(generated)
+            batch_bytes += len(original) + len(source)
+            if batch_bytes > _MAX_LOCAL_GENERATED_FILE_BYTES:
+                _invalid_file()
+            preview = generated_preview(generated.filename, original, cover)
+            candidates.append((generated, original, source, preview))
+        for index, (generated, original, source, preview) in enumerate(candidates):
+            ref, resource_id, redacted_preview = await documents.generated_files.publish(
+                http=scoped_http,
+                output=generated,
+                original=original,
+                source=source,
+                preview=preview,
+                session_id=session_id,
+                call_id=tool_call.call_id,
+                index=index,
+            )
+            refs.append(ref)
+            results.append(
+                {
+                    'kind': 'own_vault_generated_file',
+                    'artifact_id': ref.artifact_id,
+                    'preview_resource_id': resource_id,
+                    'preview': redacted_preview,
+                }
+            )
+    except Exception:  # noqa: BLE001 - no native/network error or file metadata is sent to a run
+        refused = _intake_error(
+            outcome,
+            code=DocumentFileRefusedError.sdk_error_code,
+            message=DocumentFileRefusedError.message,
+        )
+        return refused.model_copy(update={'artifact_refs': tuple(refs)})
+    return outcome.model_copy(
+        update={
+            'artifact_refs': tuple(refs),
+            'result': results[0]
+            if len(results) == 1
+            else {
+                'kind': 'own_vault_generated_files',
+                'files': results,
+            },
+        }
     )
 
 
@@ -167,7 +275,7 @@ async def _intake_single(  # noqa: PLR0913 - exact file slot and invocation fact
                 source=source,
             )
         accepted = ToolFileIntakeAccepted.model_validate(raw_response)
-        _verify_receipt(generated, accepted.artifact)
+        _verify_receipt(generated, accepted.artifact, manifest)
         if accepted.source_archive != descriptor:
             _invalid_file()
         bind_receipt = getattr(owner, 'bind_generated_file_receipt', None)
@@ -181,7 +289,16 @@ async def _intake_single(  # noqa: PLR0913 - exact file slot and invocation fact
         binascii.Error,
         httpx.HTTPError,
         MaivnHTTPError,
-    ):
+    ) as exc:
+        if isinstance(exc, MaivnHTTPError) and exc.code == 'tool_file_requires_private_storage':
+            return _intake_error(
+                outcome,
+                code='sdk_private_artifact_requires_vault',
+                message=(
+                    'This file cannot use ordinary storage. Use private storage for it. '
+                    'No copy was saved by this upload.'
+                ),
+            )
         return _intake_error(
             outcome,
             code='sdk_generated_file_intake_error',
@@ -280,7 +397,14 @@ async def _intake_private_outcome(  # noqa: PLR0913 - exact custody and output-s
     )
 
 
-def _verify_receipt(generated: GeneratedFile, artifact: OrdinaryArtifactRef) -> None:
+def _verify_receipt(
+    generated: GeneratedFile, artifact: OrdinaryArtifactRef, manifest: ToolFileIntakeManifest
+) -> None:
+    if (
+        artifact.producer.session_id != manifest.session_id
+        or artifact.producer.call_id != manifest.call_id
+    ):
+        _invalid_file()
     base = generated.expected_base
     if base is not None and (
         artifact.logical_output_id != base.logical_output_id
@@ -299,7 +423,8 @@ def _verify_receipt(generated: GeneratedFile, artifact: OrdinaryArtifactRef) -> 
         _invalid_file()
 
 
-def _declares_generated_file(tool: ToolMetadata | None) -> bool:
+def declares_generated_file(tool: ToolMetadata | None) -> bool:
+    """Whether this tool returns files instead of an ordinary result."""
     return _declared_file_kind(tool) in _GENERATED_FILE_SCHEMA_VALUES
 
 
@@ -453,7 +578,7 @@ def _intake_path(session_id: str, call_id: str, output_index: int) -> str:
     return f'/v1/sessions/{session_id}/tools/{call_id}/artifacts/{output_index}'
 
 
-__all__ = ['intake_generated_file_outcome']
+__all__ = ['declares_generated_file', 'intake_generated_file_outcome']
 
 
 def _invalid_file() -> NoReturn:

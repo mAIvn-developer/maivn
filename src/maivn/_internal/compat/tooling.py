@@ -58,6 +58,7 @@ from maivn._internal.compat.permissions import (
     declared_permission_names,
     merged_permission_names,
 )
+from maivn._internal.live_choice import marked_choice
 from maivn._internal.models import JsonObject, ToolMetadata
 from maivn._internal.tool_authority import nobody_can_approve
 
@@ -202,6 +203,8 @@ class ScopeToolifyBuilder:
         *,
         input_type: InputType | None = None,
         choices: list[str] | None = None,
+        approval_choice: str | None = None,
+        approval: bool = False,
     ) -> ScopeToolifyBuilder:
         """Declare a dependency that pauses for user input or approval."""
         self._decorators.append(
@@ -213,6 +216,8 @@ class ScopeToolifyBuilder:
                     prompt=prompt,
                     input_type=input_type,
                     choices=choices,
+                    approval_choice=approval_choice,
+                    approval=approval,
                 ),
             )
         )
@@ -477,14 +482,7 @@ def tool_metadata_for_callable(
     options = _with_recorded_safety(tool, options)
     name = options.name or _callable_name(tool)
     metadata = _metadata_for_registration(options)
-    if nobody_can_approve(metadata):
-        logger.warning(
-            "Tool '%s' has approval_policy='ask' but no approval_handler. Its calls are "
-            'refused, except in Studio, which asks there. Add an approval_handler to ask a '
-            'person.',
-            name,
-        )
-    return ToolMetadata(
+    registered = ToolMetadata(
         name=name,
         description=options.description or getdoc(tool) or f'Execute {name}.',
         always_execute=options.always_execute,
@@ -496,6 +494,14 @@ def tool_metadata_for_callable(
         before_execute=options.before_execute,
         after_execute=options.after_execute,
     )
+    if nobody_can_approve(metadata) and marked_choice(registered) is None:
+        logger.warning(
+            "Tool '%s' has approval_policy='ask' but no approval_handler. Its calls are "
+            'refused, except in Studio, which asks there. Add an approval_handler to ask a '
+            'person.',
+            name,
+        )
+    return registered
 
 
 def compile_tool_metadata(tool: ToolMetadata) -> ToolMetadata:

@@ -65,14 +65,24 @@ def test_resource_viewer_compatibility_preserves_strict_other_fields() -> None:
         ResourceRecord.model_validate(payload)
 
 
+_ORDINARY_LOCATION = {
+    'project_id': 'project-sdk',
+    'organization_id': 'org-sdk',
+    'custody_mode': 'ordinary',
+    'location': None,
+}
+
+
 def test_client_resource_methods_map_to_v1_resource_routes() -> None:
     """Resource helpers encode bytes internally and map lifecycle routes."""
     calls: list[tuple[str, str, JsonObject | None, dict[str, str]]] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx.Request) -> httpx.Response:  # noqa: PLR0911 - one per route.
         calls.append(
             (request.method, request.url.path, _json_body(request), dict(request.url.params)),
         )
+        if request.url.path == '/v1/resources/own-vault/location':
+            return httpx.Response(HTTPStatus.OK, json=_ORDINARY_LOCATION)
         if request.method == 'GET' and request.url.path == '/v1/resources':
             return httpx.Response(HTTPStatus.OK, json={'items': [_resource_json()]})
         if request.method == 'DELETE':
@@ -123,6 +133,7 @@ def test_client_resource_methods_map_to_v1_resource_routes() -> None:
     bound = client.resources.bind('resource-sdk', binding_type='agent', target_id='agent-sdk')
     restored = client.resources.restore('resource-sdk')
     rebound = client.resources.rebind('resource-sdk')
+    queued = client.resources.reprocess(rebound.resource_id, expected_updated_at=rebound.updated_at)
     deleted = client.resources.delete('resource-sdk')
 
     assert uploaded.resource_id == 'resource-sdk'
@@ -134,8 +145,10 @@ def test_client_resource_methods_map_to_v1_resource_routes() -> None:
     assert bound.scope.agent_id == 'agent-sdk'
     assert restored.binding_type == 'portal'
     assert rebound.binding_type == 'portal'
+    assert queued.processing_status == 'pending'
     assert deleted.success is True
     assert calls == [
+        ('GET', '/v1/resources/own-vault/location', None, {}),
         ('POST', '/v1/resources', _resource_upload_payload(), {}),
         (
             'GET',
@@ -158,7 +171,13 @@ def test_client_resource_methods_map_to_v1_resource_routes() -> None:
         ),
         ('POST', '/v1/resources/resource-sdk/restore', {}, {}),
         ('POST', '/v1/resources/resource-sdk/rebind', {}, {}),
-        ('DELETE', '/v1/resources/resource-sdk', None, {}),
+        (
+            'POST',
+            '/v1/resources/resource-sdk/process-again',
+            {'expected_updated_at': rebound.updated_at},
+            {},
+        ),
+        ('DELETE', '/v1/resources/resource-sdk', None, {'include_pending': 'true'}),
     ]
 
 
@@ -237,6 +256,8 @@ def test_upload_sends_the_callers_whitelist_for_redaction() -> None:
     bodies: list[JsonObject | None] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == '/v1/resources/own-vault/location':
+            return httpx.Response(HTTPStatus.OK, json=_ORDINARY_LOCATION)
         bodies.append(_json_body(request))
         return httpx.Response(HTTPStatus.OK, json=_resource_json())
 

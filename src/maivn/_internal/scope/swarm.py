@@ -3,8 +3,9 @@
 
 from __future__ import annotations
 
+from copy import copy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Literal, cast
 
 from maivn._internal.api.async_stream import run_blocking
 from maivn._internal.client import Client
@@ -65,6 +66,7 @@ from maivn._internal.scope.stream_reporting import (
     reported_stream,
 )
 from maivn._internal.scope.tools import (
+    check_approval_defaults,
     has_final_tool,
     validate_tool_metadata,
 )
@@ -128,6 +130,8 @@ class Swarm:
     system_prompt: str | SystemMessage | None = None
     client: Client | None = None
     model: str = DEFAULT_MODEL
+    approval_policy: Literal['deny', 'ask', 'allow'] | None = field(default=None, kw_only=True)
+    approval_handler: Callable[..., object] | None = field(default=None, kw_only=True, repr=False)
     before_execute: Callable[..., object] | None = None
     after_execute: Callable[..., object] | None = None
     system_tools_config: SystemToolsConfig | Mapping[str, object] | None = None
@@ -156,6 +160,7 @@ class Swarm:
     def __post_init__(self) -> None:
         """Use the injected client or the first available member agent client."""
         self.system_tools_config = coerce_system_tools_config(self.system_tools_config)
+        check_approval_defaults(self)
         self.max_cycles = checked_max_cycles(self.max_cycles, 'Swarm max_cycles')
         self.tools = register_initial_tools(self.tools)
         self.skills = normalize_skill_specs(self.skills)
@@ -199,6 +204,24 @@ class Swarm:
             self._adopt_hook_scope(agent)
         if self.client is None:
             self.client = agent.client
+
+    def _invocation_members(self) -> list[Agent]:
+        """Bind this team's defaults without mutating a shared member or its cache."""
+        check_approval_defaults(self)
+        if self.approval_policy is None and self.approval_handler is None:
+            return list(self.agents)
+        members: list[Agent] = []
+        for agent in self.agents:
+            check_approval_defaults(agent)
+            member = copy(agent)
+            member._owns_client = False  # pyright: ignore[reportPrivateUsage] # noqa: SLF001 - borrowed for one run.
+            member._parent_hook_scope = self  # pyright: ignore[reportPrivateUsage] # noqa: SLF001 - same invoking team as the policy.
+            if member.approval_policy is None:
+                member.approval_policy = self.approval_policy
+            if member.approval_handler is None:
+                member.approval_handler = self.approval_handler
+            members.append(member)
+        return members
 
     def list_agents(self) -> list[Agent]:
         """Return member agents registered with this swarm."""
@@ -283,7 +306,7 @@ class Swarm:
                         options=resolved_options,
                         tools=self.compile_tools(),
                         force_final_tool=force_final_tool,
-                        swarm_members=list(self.agents),
+                        swarm_members=self._invocation_members(),
                     ),
                     hooks,
                     scope=self,
@@ -306,7 +329,7 @@ class Swarm:
                 options=resolved_options,
                 tools=self.compile_tools(),
                 force_final_tool=force_final_tool,
-                swarm_members=list(self.agents),
+                swarm_members=self._invocation_members(),
             ),
             hooks,
             scope=self,
@@ -362,7 +385,7 @@ class Swarm:
                         options=resolved_options,
                         tools=self.compile_tools(),
                         force_final_tool=force_final_tool,
-                        swarm_members=list(self.agents),
+                        swarm_members=self._invocation_members(),
                     ),
                     hooks,
                     scope=self,
@@ -383,7 +406,7 @@ class Swarm:
                 options=resolved_options,
                 tools=self.compile_tools(),
                 force_final_tool=force_final_tool,
-                swarm_members=list(self.agents),
+                swarm_members=self._invocation_members(),
             ),
             hooks,
             scope=self,
@@ -435,7 +458,7 @@ class Swarm:
                     ),
                     tools=self.compile_tools(),
                     force_final_tool=force_final_tool,
-                    swarm_members=list(self.agents),
+                    swarm_members=self._invocation_members(),
                 ),
                 scope_execution_hooks(self),
                 scope=self,
@@ -490,7 +513,7 @@ class Swarm:
                     ),
                     tools=self.compile_tools(),
                     force_final_tool=force_final_tool,
-                    swarm_members=list(self.agents),
+                    swarm_members=self._invocation_members(),
                 ),
                 scope_execution_hooks(self),
                 scope=self,
@@ -516,7 +539,7 @@ class Swarm:
             messages_with_system_prompt(messages, self.system_prompt),
             options=self._execution_defaults().options(options),
             tools=self.compile_tools(),
-            swarm_members=list(self.agents),
+            swarm_members=self._invocation_members(),
         )
 
     async def apost_thread_message(
@@ -533,7 +556,7 @@ class Swarm:
             message,
             options=self._execution_defaults().options(options),
             tools=self.compile_tools(),
-            swarm_members=list(self.agents),
+            swarm_members=self._invocation_members(),
         )
 
     async def atime_travel_thread(
@@ -554,7 +577,7 @@ class Swarm:
             branch_from_message_id=branch_from_message_id,
             options=self._execution_defaults().options(options),
             tools=self.compile_tools(),
-            swarm_members=list(self.agents),
+            swarm_members=self._invocation_members(),
         )
 
     @refuse_removed_keywords('Swarm.time_travel_thread_stream()', REMOVED_CALL_SETTINGS)
@@ -598,7 +621,7 @@ class Swarm:
             ),
             tools=self.compile_tools(),
             force_final_tool=force_final_tool,
-            swarm_members=list(self.agents),
+            swarm_members=self._invocation_members(),
         )
         return reported_stream(events, create_reporter()) if verbose else events
 
@@ -644,7 +667,7 @@ class Swarm:
             ),
             tools=self.compile_tools(),
             force_final_tool=force_final_tool,
-            swarm_members=list(self.agents),
+            swarm_members=self._invocation_members(),
         )
         try:
             async for event in events:

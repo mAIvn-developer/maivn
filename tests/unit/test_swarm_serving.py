@@ -21,7 +21,7 @@ from maivn._internal.claiming import CLAIMS_PATH, ClaimedWork
 from maivn._internal.serving import build_serving_manifest
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
 _PROJECT_ID = '11111111-1111-1111-1111-111111111111'
 _SESSION_ID = 'ses-fire-1'
@@ -57,16 +57,26 @@ def _call(name: str) -> dict[str, Any]:
 
 
 def _approval_question(name: str) -> str:
+    call = _call(name)
+    call['arguments'] = {}
     interrupt = {
         'kind': 'tool_argument',
         'tool_name': name,
         'argument_name': '__tool_approval__',
         'thread_id': _SESSION_ID,
-        'checkpoint_id': f'tool-approval-{_SESSION_ID}-call-1',
+        'checkpoint_id': f'tool-approval-{_SESSION_ID}-call-1-review-' + 'a' * 32,
         'session_id': _SESSION_ID,
-        'tool_call': _call(name),
+        'tool_call': call,
     }
-    return _event('interrupt_required', 1, {'interrupt': interrupt})
+    return _event(
+        'interrupt_required',
+        1,
+        {
+            'interrupt': interrupt,
+            'sdk_approval_arguments': {'text': 'draft on otters'},
+            'sdk_approval_sources': {'sources': None, 'retained': None},
+        },
+    )
 
 
 def _tool_call(name: str) -> str:
@@ -119,11 +129,7 @@ class _Platform:
         if '/agents/serving' in path:
             return self._serving(request, body)
         if path == '/v1/invoke':
-            self.invokes.append(body)
-            accepted = {'session_id': _SESSION_ID, 'stream_position': 0}
-            refused = {'detail': 'Run refused.', 'code': 'run_refused'}
-            ok = self._invoke_status == HTTPStatus.ACCEPTED
-            return httpx.Response(self._invoke_status, json=accepted if ok else refused)
+            return self._start(request, body)
         if path.endswith('/events'):
             return httpx.Response(
                 200, headers={'content-type': 'text/event-stream'}, content=self._events()
@@ -133,6 +139,19 @@ class _Platform:
             self.answers.append(body)
         resumed = {'thread_id': _SESSION_ID, 'session_id': _SESSION_ID, 'stream_position': 2}
         return httpx.Response(202, json=resumed if 'answer' in body else {'accepted': True})
+
+    def _start(self, request: httpx.Request, body: dict[str, Any]) -> httpx.Response:
+        header = 'X-Maivn-Action-Review'
+        if request.method == 'HEAD':
+            assert request.headers[header] == 'exact-v1'
+            return httpx.Response(204, headers={header: 'exact-v1'})
+        self.invokes.append(body)
+        accepted = {'session_id': _SESSION_ID, 'stream_position': 0}
+        refused = {'detail': 'Run refused.', 'code': 'run_refused'}
+        ok = self._invoke_status == HTTPStatus.ACCEPTED
+        return httpx.Response(
+            self._invoke_status, json=accepted if ok else refused, headers={header: 'exact-v1'}
+        )
 
     def _serving(self, request: httpx.Request, body: dict[str, Any]) -> httpx.Response:
         self.serving_methods.append(request.method)
@@ -269,10 +288,10 @@ def test_a_members_approval_question_is_answered_here(*, approved: bool) -> None
     """The handler of a member's tool is asked, and its own answer goes back."""
     platform = _Platform(script=_approval_question('delete_draft'))
     team, _researcher, writer = _team(platform)
-    asked: list[str] = []
+    asked: list[dict[str, object]] = []
 
-    def answer(_prompt: str) -> bool:
-        asked.append('delete_draft')
+    def answer(_prompt: str, *, arguments: Mapping[str, object]) -> bool:
+        asked.append(dict(arguments))
         return approved
 
     _ = writer.add_tool(
@@ -284,7 +303,8 @@ def test_a_members_approval_question_is_answered_here(*, approved: bool) -> None
 
     asyncio.run(_serve_until(team))
 
-    assert asked == ['delete_draft']
+    assert asked == [{'text': 'draft on otters'}]
+    assert 'draft on otters' not in json.dumps(platform.answers)
     assert [body['answer']['value'] for body in platform.answers] == [approved]
     assert platform.reports[-1]['status'] == 'completed'
 

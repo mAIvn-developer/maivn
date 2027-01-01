@@ -18,6 +18,7 @@ from maivn_contracts.messages.redaction_preview import (
 )
 from maivn_contracts.runtime import BooleanInterruptResponse
 
+from maivn._internal.action_review import ActionReview, load_action, pending_id, scope_request
 from maivn._internal.api.async_stream import (
     close_async_iterator,
     run_blocking,
@@ -25,6 +26,8 @@ from maivn._internal.api.async_stream import (
 )
 from maivn._internal.artifacts import ArtifactsClient
 from maivn._internal.automatic_vault import AUTO_VAULT, AutomaticVault, AutoVault, LocalVaultConfig
+from maivn._internal.choice_stream import CheckpointReply, checkpoint_id_kind
+from maivn._internal.client_stream import StudioDecision
 from maivn._internal.client_stream import (
     hydrated_client_event as _hydrated_client_event,
 )
@@ -80,6 +83,7 @@ from maivn._internal.models import (
     ThreadAccepted,
     ThreadState,
 )
+from maivn._internal.own_vault import OwnVault
 from maivn._internal.private_artifacts import PrivateArtifactsClient
 from maivn._internal.private_data_store import (
     CALLER_HELD_PRIVATE_DATA_KEY,
@@ -109,6 +113,7 @@ from maivn._internal.wire import (
     SESSION_USAGE_PATH,
     THREAD_APPROVALS_PATH,
     THREAD_EVENTS_PATH,
+    THREAD_INTERRUPT_CANCEL_PATH,
     THREAD_INTERRUPT_RESPONSES_PATH,
     THREAD_MESSAGES_PATH,
     THREAD_STATE_PATH,
@@ -139,7 +144,7 @@ if TYPE_CHECKING:
     )
     from pathlib import Path
 
-    from maivn_contracts.messages import Message
+    from maivn_contracts.messages import Attachment, Message
 
     from maivn._internal.client_stream import PendingToolApproval
     from maivn._internal.inspection import LocalInspectionInvoke
@@ -224,8 +229,16 @@ class Client:
     ) -> RedactionPreviewResponse:
         """Preview the shielded copy asynchronously."""
         messages = to_contract_messages(prompt)
+        if user_id is None:
+            user_id = self.config.default_user_id or 'sdk-user'
+        self._own_vault.refuse_declared(
+            messages, {'known_pii_values': known_pii_values, 'pii_whitelist': pii_whitelist}
+        )
+        messages, extra_attachments = self._covered_input(
+            messages, attachments, user_id=user_id, thread_id=thread_id
+        )
         wire_prompt = (
-            prompt
+            messages[0].content
             if isinstance(prompt, str)
             else (
                 messages
@@ -234,14 +247,11 @@ class Client:
                 else messages[0]
             )
         )
-        extra_attachments = [coerce_attachment_input(a) for a in attachments or []]
         request = RedactionPreviewRequest.model_validate(
             {
                 'prompt': wire_prompt,
                 'thread_id': thread_id,
-                'user_id': user_id
-                if user_id is not None
-                else self.config.default_user_id or 'sdk-user',
+                'user_id': user_id,
                 'attachments': extra_attachments,
                 'resources': resources or [],
                 'cover_regions': cover_regions,
@@ -294,10 +304,12 @@ class Client:
     ) -> DocumentAdjustmentResponse:
         """Asynchronously adjust document outline, skew, and tilt before invocation."""
         wire_prompt: object = None
+        messages = [] if prompt is None else to_contract_messages(prompt)
+        self._own_vault.refuse_declared(messages, None)
+        messages, extra_attachments = self._covered_input(messages, attachments, everyone=True)
         if prompt is not None:
-            messages = to_contract_messages(prompt)
             wire_prompt = (
-                prompt
+                messages[0].content
                 if isinstance(prompt, str)
                 else (
                     messages
@@ -306,7 +318,6 @@ class Client:
                     else messages[0]
                 )
             )
-        extra_attachments = [coerce_attachment_input(a) for a in attachments or []]
         request = DocumentAdjustmentRequest.model_validate(
             {
                 'prompt': wire_prompt,
@@ -422,6 +433,7 @@ class Client:
         private_data_store: PrivateDataStore | AutoVault | None = AUTO_VAULT,
         local_vault: LocalVaultConfig | None = None,
         restore_private_values: bool = True,
+        own_vault_generated_files: bool = False,
         # Undocumented, underscore-prefixed test seam: lets internal tests give
         # the SDK's own internal request groupings distinct mock transports.
         # Never read from a public env var and never part of the documented
@@ -524,9 +536,6 @@ class Client:
         # concurrent runs on this `Client` would collide on that guard.
         self._control_http_client: HttpJsonClient | None = None
         self._event_http_client: HttpJsonClient | None = None
-        if local_vault is not None and not isinstance(private_data_store, AutoVault):
-            message = 'local_vault cannot be combined with an explicit private_data_store.'
-            raise ValueError(message)
         self._automatic_vault = (
             AutomaticVault(self.control_http, local_vault)
             if isinstance(private_data_store, AutoVault)
@@ -536,15 +545,27 @@ class Client:
             None if isinstance(private_data_store, AutoVault) else private_data_store
         )
         self._restore_private_values = restore_private_values
+        self._own_vault = OwnVault(
+            self.control_http,
+            local_vault,
+            generated_files_enabled=own_vault_generated_files,
+            generated_http=self._http,
+        )
+        self.own_generated_files = self._own_vault.generated_files
         self.jobs = HostedJobsClient(
-            self._http, self._options, lambda: self.config.api_key, lambda: self.config.thread_id
+            self._http,
+            self._options,
+            lambda: self.config.api_key,
+            lambda: self.config.thread_id,
+            self._own_vault,
         )
         self.memory = MemoryClient(self._http)
         self.artifacts = ArtifactsClient(self._http)
-        self.resources = ResourcesClient(self._http)
+        self.resources = ResourcesClient(self._http, own_vault=self._own_vault)
         self.skills = SkillsClient(self._http)
         self.private_artifacts = PrivateArtifactsClient(
             self._http,
+            own_generated_files=self.own_generated_files,
             vault_origin=self.config.base_url_text,
             vault_transport=vault_transport,
             timeout_seconds=self.config.timeout_seconds,
@@ -647,6 +668,7 @@ class Client:
         self,
         thread_id: str | None,
         supplied: Mapping[object, object] | None,
+        messages: SdkMessagesInput | None = None,
     ) -> Mapping[object, object] | None:
         """Merge the thread's persisted private_data under the caller's map.
 
@@ -661,7 +683,12 @@ class Client:
         they ride back here too. Once remembered, a thread's pairs ride along on
         every later call on that thread including ones supplying nothing;
         ``store.forget(thread_id)`` ends it.
+
+        A value a tool took from a document of the customer's own vault is refused first.
         """
+        self._own_vault.refuse_declared(
+            [] if messages is None else to_contract_messages(messages), supplied
+        )
         store = self._private_data_store
         if thread_id is not None and self._automatic_vault is not None:
             return await self._automatic_vault.merge(thread_id, supplied)
@@ -792,6 +819,7 @@ class Client:
             private_data = await self._thread_private_data(
                 resolved_options.thread_id,
                 private_data,
+                messages,
             )
         messages, inspection_context = capture_invoke_inspection(
             messages,
@@ -837,6 +865,44 @@ class Client:
                 if events is not None:
                     await close_async_iterator(events)
 
+    def _covered_input(
+        self,
+        messages: list[Message],
+        attachments: list[AttachmentInput] | None,
+        *,
+        user_id: str | None = None,
+        thread_id: str | None = None,
+        everyone: bool = False,
+    ) -> tuple[list[Message], list[Attachment]]:
+        """Cover private values from the customer's own vault in what a preview sends."""
+        files = [coerce_attachment_input(item) for item in attachments or []]
+        # The files that come beside the messages take the same way as those in them.
+        sent = [
+            *(message.model_dump(mode='json') for message in messages),
+            {'attachments': [file.model_dump(mode='json') for file in files]},
+        ]
+        covered = self._own_vault.cover_messages(
+            sent, user_id=user_id, thread_id=thread_id, everyone=everyone
+        )
+        if covered == sent:
+            return messages, files
+        return (
+            [
+                type(message).model_validate(item)
+                for message, item in zip(messages, covered, strict=False)
+            ],
+            [
+                type(file).model_validate(item)
+                for file, item in zip(files, covered[-1]['attachments'], strict=True)
+            ],
+        )
+
+    def _outgoing(self, messages: list[JsonObject], options: RunOptions) -> list[JsonObject]:
+        """Cover private values from documents of the customer's own vault."""
+        return self._own_vault.cover_messages(
+            messages, user_id=options.user_id, thread_id=options.thread_id
+        )
+
     def _accepted_stream(  # noqa: PLR0913 - shared local state for both invoke paths.
         self,
         session_id: str,
@@ -854,6 +920,7 @@ class Client:
         # Known private values are for local resolution only. Construct this
         # map after dispatch so it never changes the server's input.
         resolution_data = _local_resolution_data(messages, private_data)
+        documents = self._own_vault.run(options.user_id, thread_id=options.thread_id)
         runtime = LocalToolRuntime(
             all_tools,
             private_data=resolution_data,
@@ -862,6 +929,7 @@ class Client:
             inspection_context=(
                 inspection_context.accepted(session_id) if inspection_context is not None else None
             ),
+            documents=documents,
         )
         # Tool execution continues independently while the caller drains the
         # bounded FIFO. Capacity errors are surfaced after the admitted events.
@@ -880,6 +948,7 @@ class Client:
             _telemetry_client_events(resolved),
             private_data=resolution_data if self._restore_private_values else None,
             session_id=session_id,
+            documents=documents if self._restore_private_values else None,
         )
 
     async def stream_session(
@@ -970,6 +1039,7 @@ class Client:
         private_data = await self._thread_private_data(
             resolved_options.thread_id,
             private_data,
+            messages,
         )
         invocation_payload = _thread_invocation_payload(
             resolved_options,
@@ -979,7 +1049,7 @@ class Client:
             swarm_members=swarm_members,
         )
         payload: dict[str, object] = {
-            'messages': message_payloads(messages),
+            'messages': self._outgoing(message_payloads(messages), resolved_options),
             'run_config': run_config_payload(resolved_options),
             **optional_run_options(resolved_options),
             **invocation_payload,
@@ -1027,7 +1097,7 @@ class Client:
     ) -> ThreadAccepted:
         """Continue a thread asynchronously with a new message."""
         resolved_options = self._options(options).model_copy(update={'thread_id': thread_id})
-        private_data = await self._thread_private_data(thread_id, private_data)
+        private_data = await self._thread_private_data(thread_id, private_data, message)
         invocation_payload = _thread_invocation_payload(
             resolved_options,
             tools=tools,
@@ -1036,7 +1106,7 @@ class Client:
             swarm_members=swarm_members,
         )
         payload = {
-            'message': _single_thread_message(message),
+            'message': self._outgoing([_single_thread_message(message)], resolved_options)[0],
             'run_config': run_config_payload(resolved_options),
             **optional_run_options(resolved_options),
             **invocation_payload,
@@ -1098,7 +1168,7 @@ class Client:
     ) -> ThreadAccepted:
         """Asynchronously create a same-thread path from a prior checkpoint."""
         resolved_options = self._options(options).model_copy(update={'thread_id': thread_id})
-        private_data = await self._thread_private_data(thread_id, private_data)
+        private_data = await self._thread_private_data(thread_id, private_data, message)
         return await self._dispatch_time_travel_thread(
             thread_id,
             checkpoint_id=checkpoint_id,
@@ -1134,7 +1204,7 @@ class Client:
         )
         payload: dict[str, object] = {
             'checkpoint_id': checkpoint_id,
-            'message': _single_thread_message(message),
+            'message': self._outgoing([_single_thread_message(message)], options)[0],
             'run_config': run_config_payload(options),
             **optional_run_options(options),
             **invocation_payload,
@@ -1189,7 +1259,7 @@ class Client:
     ) -> AsyncGenerator[StreamEvent, None]:
         """Asynchronously rewind a thread and stream the accepted session."""
         resolved_options = self._options(options).model_copy(update={'thread_id': thread_id})
-        private_data = await self._thread_private_data(thread_id, private_data)
+        private_data = await self._thread_private_data(thread_id, private_data, message)
         message, inspection_context = capture_invoke_inspection(
             message,
             private_data=private_data,
@@ -1246,10 +1316,33 @@ class Client:
         decision: ApprovalDecision,
     ) -> ThreadAccepted:
         """Submit a thread approval decision asynchronously."""
-        payload = decision.model_dump(mode='json', exclude_none=True)
+        reason = self._own_vault.cover_text(decision.reason, thread_id=thread_id)
+        payload = decision.model_copy(update={'reason': reason}).model_dump(
+            mode='json', exclude_none=True
+        )
         path = THREAD_APPROVALS_PATH.format(thread_id=thread_id, interrupt_id=interrupt_id)
         # Answering resumes a paused run, so it waits out the concurrent-job limit too.
         return ThreadAccepted.model_validate(await self._http().post_run_start(path, payload))
+
+    async def _open_studio_action(self, thread_id: str, interrupt_id: str) -> dict[str, object]:
+        """Display a live review only while this process owns the waiting run."""
+        pending = self._pending_tool_approvals.get((thread_id, interrupt_id))
+        if pending is None:
+            message = 'No active local review for that question.'
+            raise ValueError(message)
+        return await pending.open_review()
+
+    async def _answer_studio_action(
+        self, thread_id: str, interrupt_id: str, *, review_id: str, choice: str | None = None
+    ) -> ThreadAccepted:
+        """Keep the local receipt and chosen caption out of the platform's answer."""
+        return await self.asubmit_interrupt_response(
+            thread_id,
+            interrupt_id,
+            answer=StudioDecision(review_id, choice),
+            responded_by='studio-user',
+            surface='studio',
+        )
 
     def submit_interrupt_response(
         self,
@@ -1281,33 +1374,68 @@ class Client:
         surface: str = 'sdk',
     ) -> ThreadAccepted:
         """Asynchronously submit a typed non-approval interrupt answer."""
-        typed_answer = _interrupt_response(answer)
+        pending = self._pending_tool_approvals.get((thread_id, interrupt_id))
+        decision = answer if isinstance(answer, StudioDecision) else None
+        if decision is not None:
+            answer = decision.resolve(pending, surface)
+        checkpoint = checkpoint_id_kind(interrupt_id)
+        followup = checkpoint == 'followup'
+        if followup and not isinstance(answer, CheckpointReply):
+            # A client restored by a trusted backend can serve its configured user.
+            # The display name in responded_by is never an access assertion.
+            answer = CheckpointReply(
+                _interrupt_response(answer), self.config.default_user_id or 'sdk-user'
+            )
+        typed_answer = (
+            answer.answer if isinstance(answer, CheckpointReply) else _interrupt_response(answer)
+        )
+        covered = self._own_vault.cover_answer(
+            typed_answer, thread_id=thread_id, interrupt_id=interrupt_id
+        )
         payload = {
-            'answer': typed_answer.model_dump(mode='json'),
+            'answer': covered.model_dump(mode='json'),
             'responded_by': responded_by,
             'surface': surface,
         }
+        if isinstance(answer, CheckpointReply) and answer.preview_id is not None:
+            if covered != typed_answer:
+                message = 'The reviewed choice cannot be sent unchanged.'
+                raise ValueError(message)
+            payload['preview_id'] = str(answer.preview_id)
         path = THREAD_INTERRUPT_RESPONSES_PATH.format(
             thread_id=thread_id,
             interrupt_id=interrupt_id,
         )
-        pending = self._pending_tool_approvals.get((thread_id, interrupt_id))
+        if followup and (pending is not None or 'preview_id' in payload):
+            message = 'A follow-up cannot be answered as an action.'
+            raise ValueError(message)
         # Recorded first: the platform may start the call before this request returns.
         consent = (
-            pending.record()
-            if pending is not None
-            and isinstance(typed_answer, BooleanInterruptResponse)
-            and typed_answer.value
-            else None
+            pending.record_answer(decision, typed_answer, covered) if pending is not None else None
         )
         try:
             # Answering resumes a paused run, so it waits out the concurrent-job limit too.
-            accepted = await self._http().post_run_start(path, payload)
+            http = self._http()
+            if isinstance(answer, CheckpointReply):
+                http, path = scope_request(http, path, answer.user_id)
+            accepted = await http.post_run_start(
+                path,
+                payload,
+                saved_answer=checkpoint is not None and isinstance(answer, CheckpointReply),
+            )
         except BaseException:
             if pending is not None and consent is not None:
                 pending.withdraw(consent)
             raise
-        self._pending_tool_approvals.pop((thread_id, interrupt_id), None)
+        if (
+            pending is not None
+            and self._pending_tool_approvals.get((thread_id, interrupt_id)) is pending
+        ):
+            self._pending_tool_approvals.pop((thread_id, interrupt_id))
+            pending.close(
+                declined=isinstance(typed_answer, BooleanInterruptResponse)
+                and not typed_answer.value
+            )
         return ThreadAccepted.model_validate(accepted)
 
     def session_usage(self, session_id: str) -> ProviderUsage:
@@ -1325,14 +1453,41 @@ class Client:
         _ = payload.pop('session_id', None)
         return ProviderUsage.model_validate(payload)
 
-    def get_thread(self, thread_id: str) -> ThreadState:
-        """Fetch thread state and history."""
-        return run_blocking(lambda: self.aget_thread(thread_id))
+    def review_action(self, thread: ThreadState, *, user_id: str) -> ActionReview:
+        """Open a pending hosted action for this customer without answering it."""
+        return run_blocking(lambda: self.areview_action(thread, user_id=user_id))
 
-    async def aget_thread(self, thread_id: str) -> ThreadState:
-        """Fetch thread state and history asynchronously."""
+    async def areview_action(self, thread: ThreadState, *, user_id: str) -> ActionReview:
+        """Open a pending hosted action asynchronously without resuming the run."""
+        return await load_action(self, self._http(), thread, user_id)
+
+    def cancel_question(self, thread: ThreadState, *, user_id: str) -> None:
+        """Cancel this exact pending question without approving or resuming the action."""
+        run_blocking(lambda: self.acancel_question(thread, user_id=user_id))
+
+    async def acancel_question(self, thread: ThreadState, *, user_id: str) -> None:
+        """Cancel this pending question even if its private arguments cannot be opened."""
+        path = THREAD_INTERRUPT_CANCEL_PATH.format(
+            thread_id=thread.thread_id, interrupt_id=pending_id(thread)
+        )
+        http, path = scope_request(self._http(), path, user_id)
+        await http.post(path, {})
+
+    def get_thread(self, thread_id: str, *, user_id: str | None = None) -> ThreadState:
+        """Fetch thread state and history, optionally scoped to a customer."""
+        return run_blocking(lambda: self.aget_thread(thread_id, user_id=user_id))
+
+    async def aget_thread(self, thread_id: str, *, user_id: str | None = None) -> ThreadState:
+        """Fetch thread state and history asynchronously, optionally scoped to a customer."""
         path = THREAD_STATE_PATH.format(thread_id=thread_id)
-        return ThreadState.from_payload(await self._http().get(path))
+        http = self._http()
+        if user_id is not None:
+            http, path = scope_request(http, path, user_id)
+        result = ThreadState.from_payload(await http.get(path))
+        if result.thread_id != thread_id:
+            message = 'The service returned a different conversation.'
+            raise ValueError(message)
+        return result
 
     def thread_events(
         self,
@@ -1351,7 +1506,8 @@ class Client:
     ) -> AsyncGenerator[StreamEvent, None]:
         """Stream events asynchronously for an existing thread."""
         path = THREAD_EVENTS_PATH.format(thread_id=thread_id)
-        events = _telemetry_client_events(self._stream_path(path, options=self._options(options)))
+        resolved = self._options(options).model_copy(update={'thread_id': thread_id})
+        events = _telemetry_client_events(self._stream_path(path, options=resolved))
         try:
             async for event in events:
                 yield event
@@ -1380,7 +1536,10 @@ class Client:
             tool_timeout_seconds=options.tool_execution_timeout,
         )
         payload: dict[str, object] = {
-            'messages': message_payloads(messages),
+            # A person approved exactly this text, and it was checked above to be that text.
+            'messages': message_payloads(messages)
+            if options.redaction_preview_id is not None
+            else self._outgoing(message_payloads(messages), options),
             'run_config': run_config_payload(options),
             **optional_run_options(options),
             **skill_selection_payload(options),
@@ -1413,7 +1572,15 @@ class Client:
         params: dict[str, int | str] = dict(resume_params(options) or {})
         if redacted_output:
             params['redacted_output'] = 'true'
-        response = await self._http(timeout_seconds=options.timeout).stream(path, params=params)
+        http = self._http(timeout_seconds=options.timeout)
+        if 'user_id' in options.model_fields_set:
+            # Keep unscoped legacy reads available. Explicit choices, including a
+            # configured single customer, also bind session replay after a handoff.
+            if options.user_id == 'sdk-user':
+                params['user_id'] = options.user_id
+            else:
+                http = http.for_user(options.user_id)
+        response = await http.stream(path, params=params)
         projector = StreamEventProjector()
         try:
             async for event in iter_sse_response(response):

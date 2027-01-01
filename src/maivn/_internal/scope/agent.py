@@ -74,6 +74,7 @@ from maivn._internal.scope.stream_reporting import (
     reported_stream,
 )
 from maivn._internal.scope.tools import (
+    check_approval_defaults,
     has_final_tool,
     resolve_force_final_tool,
     select_targeted_tools,
@@ -150,6 +151,8 @@ class Agent:
     use_as_final_output: bool = False
     included_nested_synthesis: bool | Literal['auto'] = 'auto'
     force_final_tool: bool = False
+    approval_policy: Literal['deny', 'ask', 'allow'] | None = field(default=None, kw_only=True)
+    approval_handler: Callable[..., object] | None = field(default=None, kw_only=True, repr=False)
     before_execute: Callable[..., object] | None = None
     after_execute: Callable[..., object] | None = None
     hook_execution_mode: HookExecutionMode = 'tool'
@@ -183,6 +186,7 @@ class Agent:
         self.memory_config = coerce_memory_config(self.memory_config)
         self.private_data = normalize_private_data(self.private_data)
         self.system_tools_config = coerce_system_tools_config(self.system_tools_config)
+        check_approval_defaults(self)
         self.max_cycles = checked_max_cycles(self.max_cycles, 'Agent max_cycles')
         self.tools = register_initial_tools(self.tools)
         self.skills = normalize_skill_specs(self.skills)

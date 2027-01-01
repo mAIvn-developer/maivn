@@ -316,10 +316,10 @@ class FakeApi:
 
     def __init__(self, driver: str) -> None:
         """Start an empty script recorded under `driver`."""
-        self._answers: dict[tuple[str, str], list[Reply]] = {}
+        self._answers: dict[tuple[str, str], list[Reply | Responder]] = {}
         self.transport = RecordingTransport(driver, self._respond)
 
-    def answer(self, method: str, path: str, *replies: Reply) -> None:
+    def answer(self, method: str, path: str, *replies: Reply | Responder) -> None:
         """Answer `method path` with `replies` in order, repeating the last one."""
         self._answers[(method, path)] = list(replies)
 
@@ -343,7 +343,8 @@ class FakeApi:
         if not replies:
             message = f'{self.transport.driver}: unscripted request {key[0]} {key[1]}'
             raise AssertionError(message)
-        return replies.pop(0) if len(replies) > 1 else replies[0]
+        reply = replies.pop(0) if len(replies) > 1 else replies[0]
+        return reply(request) if callable(reply) else reply
 
 
 Driver: TypeAlias = 'Callable[[FakeApi], Awaitable[None]]'

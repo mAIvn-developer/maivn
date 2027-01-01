@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import ClassVar, Literal, Protocol, TypeAlias, cast
 
@@ -24,6 +24,7 @@ from pydantic import (
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import SkipJsonSchema
 
 from maivn._internal.removed_settings import refuse_removed_fields
 from maivn._internal.tls import tls_context
@@ -79,7 +80,7 @@ _CREDENTIAL_ARG_NAMES = frozenset(
 _ARG_NAME_SEPARATORS = re.compile(r'[-_\s]')
 
 
-def _is_credential_arg_name(name: str) -> bool:
+def is_credential_arg_name(name: str) -> bool:
     """Return True when an argument name only ever holds a credential."""
     return _ARG_NAME_SEPARATORS.sub('', name).lower() in _CREDENTIAL_ARG_NAMES
 
@@ -536,6 +537,16 @@ class MCPServer(BaseModel):
     tool_defaults: dict[str, JsonObject] | None = None
     injected_tool_args: JsonObject | None = None
     model_visible_tool_args: list[str] | None = None
+    read_only_tools: tuple[str, ...] = Field(default=(), exclude_if=lambda x: not x)
+    # Discovery may add new actions. The author can require a decision for
+    # every action on this server. Only the rule travels with saved settings.
+    approval_policy: Literal['ask', 'deny'] | None = Field(
+        default=None, exclude_if=lambda x: x is None
+    )
+    approval_handler: SkipJsonSchema[Callable[..., object] | None] = Field(
+        default=None, exclude=True, repr=False
+    )
+    allow_document_values: bool = False
     max_calls_per_minute: int | None = None
     max_calls_per_day: int | None = None
     request_timeout_seconds: float | None = None
@@ -611,7 +622,7 @@ class MCPServer(BaseModel):
             name
             for name in cast('Mapping[str, object]', properties)
             if name not in forced_visible
-            and (name in explicitly_injected or _is_credential_arg_name(name))
+            and (name in explicitly_injected or is_credential_arg_name(name))
         }
         return frozenset(hidden)
 
@@ -648,8 +659,42 @@ class MCPServer(BaseModel):
         return runtime
 
 
+@dataclass(frozen=True, slots=True)
+class MCPToolTarget:
+    """Callable bridge from a brokered SDK tool call to its registered MCP server."""
+
+    server: MCPServer
+    tool_name: str
+    default_args: Mapping[str, object]
+    injected_args: Mapping[str, object] = field(default_factory=dict[str, object])
+
+    @property
+    def refuses_document_values(self) -> bool:
+        """Whether private values from the customer's documents may not go to this server."""
+        return not self.server.allow_document_values
+
+    def prepare(self, arguments: Mapping[str, object]) -> JsonObject:
+        """Complete the registered server inputs before any review."""
+        merged = dict(self.default_args)
+        merged.update(arguments)
+        # Injected arguments win. They are already hidden from the model, but a
+        # forged credential overwriting the configured one is the failure this
+        # exists to prevent, so it must lose here too.
+        merged.update(self.injected_args)
+        return merged
+
+    def call_prepared(self, **arguments: object) -> JsonObject:
+        """Dispatch the approved copy. Never merge defaults into it again."""
+        return self.server.call_tool(self.tool_name, arguments)
+
+    def __call__(self, **arguments: object) -> JsonObject:
+        return self.call_prepared(**self.prepare(arguments))
+
+
 __all__ = [
     'JsonObject',
     'MCPAutoSetup',
     'MCPServer',
+    'MCPToolTarget',
+    'is_credential_arg_name',
 ]

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import tempfile
 from http import HTTPStatus
 from pathlib import Path
@@ -33,6 +34,7 @@ from maivn_contracts.artifacts import (
     vault_work_request_json_bytes,
 )
 
+from maivn import LocalVaultConfig
 from maivn._internal.private_artifacts import (
     TransientVaultClientProof,
     _proof_raw,  # pyright: ignore[reportPrivateUsage] - commitments bind the raw proof.
@@ -40,6 +42,8 @@ from maivn._internal.private_artifacts import (
 from tests.contract.api_calls.recording import BASE_URL, FakeApi, Reply
 
 if TYPE_CHECKING:
+    import httpx
+
     from maivn import Client
 
 ORIGIN = BASE_URL
@@ -607,7 +611,116 @@ async def private_ingest_recovered(api: FakeApi) -> None:
         await client.private_artifacts.aingest_file(work, proof=proof, output=output, source=source)
 
 
+async def own_generated_document(api: FakeApi) -> None:
+    """Publish a preview and exercise local recovery, read authority and removal."""
+    document = 'own_gen_' + 'd' * 32
+    original = b'Test document'
+    ref = _ref(
+        kind='other',
+        mime_type='application/octet-stream',
+        display_label='Private artifact',
+        creation_receipt_id=document,
+        artifact_id=document,
+        logical_output_id=document,
+        producer={
+            'producer_class': 'vault',
+            'producer_id': 'customer_own_vault',
+            'root_invocation_id': 'inv_1',
+            'session_id': 'ses_1',
+            'call_id': 'call_1',
+        },
+    )
+    stored = ref.model_dump(mode='json')
+    resource = 'resource-private-report'
+    base = '/v1/resources/own-vault/generated-files'
+    api.answer('GET', base + '/capability', Reply(json={'enabled': True}))
+    api.answer(
+        'GET',
+        '/v1/resources/own-vault/location',
+        Reply(
+            json={
+                'project_id': 'prj_1',
+                'organization_id': 'org_1',
+                'custody_mode': 'managed',
+                'location': 'own_vault',
+            }
+        ),
+    )
+
+    def prepare(request: httpx.Request) -> Reply:
+        payload = json.loads(request.content)
+        metadata = {
+            'resource_id': resource,
+            'artifact': stored,
+            'nonce': payload['generated_file']['nonce'],
+        }
+        api.answer('GET', base + '/by-slot', Reply(json={**metadata, 'state': 'pending'}))
+        api.answer('GET', base + '/' + document, Reply(json={**metadata, 'state': 'available'}))
+        api.answer('DELETE', base + '/' + document, Reply(json={**metadata, 'state': 'deleted'}))
+        return Reply(
+            json={
+                'resource_id': resource,
+                'artifact': stored,
+                'max_original_bytes': MAX_SOURCE_BYTES,
+                'content_base64': payload['content_base64'],
+                'publication': 'prepared',
+                'key_space': 'doc0123456789abcdef',
+                'media_type': 'text/plain',
+                'values_base64': 'e30=',
+                'existing': None,
+            }
+        )
+
+    api.answer('POST', '/v1/resources/own-vault/prepare', prepare)
+    api.answer(
+        'POST',
+        '/v1/resources/own-vault/publish',
+        Reply(
+            json={
+                'resource_id': resource,
+                'metadata': {'own_vault_generated_file': stored},
+            }
+        ),
+    )
+    with tempfile.TemporaryDirectory() as folder:
+        settings = LocalVaultConfig(folder, lambda: b'k' * 32)
+        client = api.client(local_vault=settings, own_vault_generated_files=True)
+        service = client.own_generated_files
+        output = GeneratedFile(
+            kind='generated_file',
+            artifact_kind=ref.kind,
+            filename='report.txt',
+            path=str(Path(folder) / 'report.txt'),
+            mime_type=ref.mime_type,
+            size_bytes=len(original),
+            sha256=hashlib.sha256(original).hexdigest(),
+            custody='ordinary',
+        )
+        scoped = client._http().for_user('owner')  # noqa: SLF001 # pyright: ignore[reportPrivateUsage] - same transport as tool delivery.
+        published, _, _ = await service.publish(
+            http=scoped,
+            output=output,
+            original=original,
+            source=b'editable',
+            preview='summary',
+            session_id='ses_1',
+            call_id='call_1',
+            index=0,
+        )
+        found = await service.find_output(
+            session_id='ses_1', call_id='call_1', output_index=0, user_id='owner'
+        )
+        assert found == published
+        assert await service.resume(found, session_id='ses_1', user_id='owner') == ref
+        files = client.private_artifacts
+        assert await files.adownload(ref, session_id='ses_1', user_id='owner') == original
+        assert await files.adownload_source(ref, session_id='ses_1', user_id='owner') == b'editable'
+        removed = await service.delete(ref, session_id='ses_1', user_id='owner')
+        assert removed.local_removed
+
+
 DRIVERS = (
+    own_generated_document,
     private_publish_file,
     private_ingest_recovered,
     private_retrieval_work,

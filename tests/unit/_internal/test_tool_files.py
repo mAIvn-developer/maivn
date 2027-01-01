@@ -23,10 +23,16 @@ from maivn_contracts.tools import ErrorToolOutcome, OkToolOutcome, ToolCall
 from pydantic import AnyUrl
 
 from maivn import Agent, Client, tool_output
+from maivn._internal.compat.decorators import depends_on_tool
 from maivn._internal.config import ClientConfig
 from maivn._internal.models import ToolMetadata
 from maivn._internal.private_artifacts import PrivateArtifactsClient
+from maivn._internal.tool_runtime import LocalToolRuntime
 from maivn._internal.transport.http import HttpJsonClient
+from tests.unit._internal.test_tool_runtime import (
+    _routed_start,  # pyright: ignore[reportPrivateUsage]
+    _tool_start_event,  # pyright: ignore[reportPrivateUsage]
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -135,6 +141,55 @@ def _tool(*, generated_output: bool, authorized_root: Path | None = None) -> Too
             GeneratedFile.model_json_schema() if generated_output else {'type': 'object'}
         ),
     )
+
+
+@pytest.mark.parametrize('accept', [True, False])
+def test_pending_replacement_cannot_be_used_as_an_attachment(
+    tmp_path: Path, *, accept: bool
+) -> None:
+    """No old file or unchecked replacement can supply the send while intake is pending."""
+    delivered: list[str] = []
+
+    def render(filename: str) -> GeneratedFile:
+        return GeneratedFile.model_validate(_generated(tmp_path / filename, filename.encode()))
+
+    @depends_on_tool(render, arg_name='entry')
+    def send(entry: GeneratedFile) -> None:
+        delivered.append(entry.filename)
+
+    runtime = LocalToolRuntime(
+        [
+            ToolMetadata(
+                name='render', target=render, output_schema=GeneratedFile.model_json_schema()
+            ),
+            ToolMetadata(name='send', target=send),
+        ],
+        private_data=None,
+    )
+    lineage = {'session_id': 'team', 'invocation_id': 'inv', 'agent_id': 'sales'}
+    sending = _routed_start('send', member='sales', source_member='sales', producer='render')
+    for key in ('first', 'latest'):
+        filename = f'{key}.docx'
+        (tmp_path / filename).write_bytes(filename.encode())
+        frame = _tool_start_event('render', {'filename': filename}, call_id=key, lineage=lineage)
+        result = asyncio.run(runtime.outcome_for_event(frame))
+        assert isinstance(result, OkToolOutcome)
+        if key == 'latest':
+            waiting = asyncio.run(runtime.outcome_for_event(sending))
+            assert isinstance(waiting, ErrorToolOutcome)
+            assert not delivered
+        ref = _artifact_ref(filename.encode())
+        ref['display_filename'] = filename
+        producer = cast('dict[str, object]', ref['producer'])
+        producer.update(session_id='team', root_invocation_id='inv', call_id=key)
+        if key == 'first' or accept:
+            artifact = OrdinaryArtifactRef.model_validate(ref)
+            result = result.model_copy(update={'artifact_refs': (artifact,)})
+        runtime.finish_generated_result(ToolCall.model_validate(frame.payload['tool_call']), result)
+
+    completed = asyncio.run(runtime.outcome_for_event(sending))
+    assert isinstance(completed, OkToolOutcome if accept else ErrorToolOutcome)
+    assert delivered == (['latest.docx'] if accept else [])
 
 
 def test_generated_file_intake_entrypoint_exists() -> None:
@@ -498,7 +553,10 @@ def test_revision_intake_binds_receipt_to_exact_base_before_source_hook(
     assert len(bound) == (0 if wrong_lineage else 1)
 
 
-@pytest.mark.parametrize('wrong_field', ['sha256', 'size_bytes', 'mime_type', 'display_filename'])
+@pytest.mark.parametrize(
+    'wrong_field',
+    ['sha256', 'size_bytes', 'mime_type', 'display_filename', 'call_id', 'session_id'],
+)
 def test_intake_receipt_must_describe_the_uploaded_file(tmp_path: Path, wrong_field: str) -> None:
     """A valid-shaped receipt for different bytes must never become the attachment."""
     raw = b'PK\x03\x04docx-bytes'
@@ -511,7 +569,11 @@ def test_intake_receipt_must_describe_the_uploaded_file(tmp_path: Path, wrong_fi
         'mime_type': 'application/pdf',
         'display_filename': 'wrong.docx',
     }
-    ref[wrong_field] = replacements[wrong_field]
+    if wrong_field in ('session_id', 'call_id'):
+        producer = cast('dict[str, object]', ref['producer'])
+        producer[wrong_field] = 'a-different-operation'
+    else:
+        ref[wrong_field] = replacements[wrong_field]
     client = HttpJsonClient(
         base_url='http://testserver',
         api_key='test-key',
@@ -574,6 +636,44 @@ def test_lookalike_result_without_declared_contract_is_not_uploaded(tmp_path: Pa
 
     assert outcome == original
     assert requests == 0
+
+
+@requires_tool_file_intake
+def test_private_project_explains_the_storage_destination(tmp_path: Path) -> None:
+    """Use a fixed explanation without leaking a filename or the server message."""
+    raw = b'PK\x03\x04unavailable-intake'
+    path = tmp_path / 'report.docx'
+    path.write_bytes(raw)
+
+    async def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            HTTPStatus.UNPROCESSABLE_ENTITY,
+            json={'detail': 'sensitive reply', 'code': 'tool_file_requires_private_storage'},
+        )
+
+    outcome = asyncio.run(
+        intake_generated_file_outcome(
+            session_id='session_sdk_file',
+            tool_call=_tool_call(),
+            tool=_tool(generated_output=True, authorized_root=tmp_path),
+            private_data_keys=(),
+            outcome=_outcome(_generated(path, raw)),
+            http=HttpJsonClient(
+                base_url='http://testserver',
+                api_key='test-key',
+                timeout_seconds=1,
+                transport=httpx.MockTransport(handler),
+            ),
+        )
+    )
+
+    assert isinstance(outcome, ErrorToolOutcome)
+    assert outcome.error.code == 'sdk_private_artifact_requires_vault'
+    assert str(path) not in outcome.error.message
+    assert 'ordinary storage' in outcome.error.message
+    assert 'private storage' in outcome.error.message
+    assert 'sensitive reply' not in outcome.error.message
+    assert path.name not in outcome.error.message
 
 
 @requires_tool_file_intake

@@ -9,14 +9,16 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from http import HTTPStatus
 from threading import Lock
-from typing import TYPE_CHECKING, Any, Protocol, TypeAlias, cast
+from typing import TYPE_CHECKING, Any, Literal, Protocol, TypeAlias, cast
 from urllib.parse import quote
 
 import httpx
 from maivn_contracts.runtime.customer_scope import memory_owner_user_id
+from maivn_contracts.tools.review_scope import REVIEW_HEADER, REVIEW_OUTCOME_HEADER, REVIEW_VERSION
 
 from maivn._internal.compat.logging import get_logger
 from maivn._internal.concurrent_jobs import (
@@ -46,6 +48,11 @@ JsonValue: TypeAlias = JsonObject | list[Any] | str | int | float | bool | None
 HTTP_ERROR_MIN_STATUS = 400
 # Looked up at call time so tests can record waits instead of sleeping.
 _sleep = asyncio.sleep
+
+
+review_outcome: ContextVar[Literal['no_answer', 'not_shown'] | None] = ContextVar(
+    'review_outcome', default=None
+)
 
 
 class AsyncTransport(Protocol):
@@ -116,6 +123,11 @@ class HttpJsonClient:
         self._shared_client: tuple[asyncio.AbstractEventLoop, httpx.AsyncClient] | None = None
         self._memory_subject: str | None = None
 
+    @property
+    def memory_subject(self) -> str | None:
+        """The customer subject this client was bound to, if any."""
+        return self._memory_subject
+
     def for_user(self, user_id: str) -> HttpJsonClient:
         """Bind a developer-asserted customer subject to an independent client."""
         subject = memory_owner_user_id(user_id)
@@ -164,11 +176,37 @@ class HttpJsonClient:
 
     async def post(self, path: str, payload: JsonObject) -> JsonObject:
         """POST a JSON object and return a JSON object."""
+        run = path in {'/v1/invoke', '/v1/threads'} or (
+            path.startswith('/v1/threads/') and path.endswith(('/messages', '/time-travel'))
+        )
+        headers = self._headers()
+        status = review_outcome.get()
+        if status and '/interrupts/tool-approval-' in path and path.endswith('/responses'):
+            headers[REVIEW_OUTCOME_HEADER] = status
+        guarded = run and _asks(payload)
+        if run:
+            headers[REVIEW_HEADER] = REVIEW_VERSION
         async with self._request_client() as client:
-            response = await client.post(path, json=payload, headers=self._headers())
-            return _response_object(response)
+            if guarded:
+                # Check before starting a run. Confirm the actual response too in case
+                # a rolling release routed it to a different version.
+                probe = await client.head('/v1/invoke', headers=headers)
+                if probe.status_code in (
+                    HTTPStatus.UNAUTHORIZED,
+                    HTTPStatus.FORBIDDEN,
+                    HTTPStatus.TOO_MANY_REQUESTS,
+                ):
+                    _raise_for_status(probe)
+                _check_protocol(probe)
+            response = await client.post(path, json=payload, headers=headers)
+            result = _response_object(response)
+            if guarded:
+                _check_protocol(response)
+            return result
 
-    async def post_run_start(self, path: str, payload: JsonObject) -> JsonObject:
+    async def post_run_start(
+        self, path: str, payload: JsonObject, *, saved_answer: bool = False
+    ) -> JsonObject:
         """POST a request that starts or resumes a run, waiting out concurrent-job refusals.
 
         Used for run starts and for answers that resume a paused run (approvals and
@@ -176,16 +214,28 @@ class HttpJsonClient:
         progress admitted and recorded nothing, so the same request is sent again
         after the wait the platform asked for (else 5 seconds, kept within 1..30).
         When the next wait would take the total past the wait budget, the refusal
-        is raised. Every other answer,
-        including every other 429, is returned or raised as `post` would.
+        is raised. Only a saved question can additionally wait once for a
+        confirmed pending save. Other errors still surface immediately.
         """
+        return await self._wait_for_admission(
+            path, payload, operation='answer' if saved_answer else 'start'
+        )
+
+    async def post_checkpoint_review(self, path: str) -> JsonObject:
+        """Ask for the current action again only if it was still being saved."""
+        return await self._wait_for_admission(path, {}, operation='review')
+
+    async def _wait_for_admission(
+        self, path: str, payload: JsonObject, *, operation: Literal['start', 'answer', 'review']
+    ) -> JsonObject:
         waited = 0.0
+        retried_save = False
         while True:
             try:
                 return await self.post(path, payload)
             except ConcurrentJobsLimitError as refusal:
                 wait = concurrent_jobs_wait(refusal)
-                if waited + wait > self._run_start_wait_seconds:
+                if operation == 'review' or waited + wait > self._run_start_wait_seconds:
                     raise
                 get_logger().info(
                     'Concurrent job limit reached (%s of %s in progress); retrying in %d seconds.',
@@ -193,8 +243,23 @@ class HttpJsonClient:
                     _shown(refusal.limit),
                     wait,
                 )
-                await _sleep(wait)
-                waited += wait
+            except MaivnHTTPError as error:
+                # The server can confirm that it never offered this answer.
+                # A lost reply, a timeout or a generic 503 makes no such promise.
+                wait = 1
+                if (
+                    operation == 'start'
+                    or retried_save
+                    or waited + wait > self._run_start_wait_seconds
+                    or error.status_code != HTTPStatus.SERVICE_UNAVAILABLE
+                    or error.code != 'checkpoint_storage_unavailable'
+                    or not isinstance(error.detail, dict)
+                    or cast('JsonObject', error.detail).get('checkpoint_save_pending') is not True
+                ):
+                    raise
+                retried_save = True
+            await _sleep(wait)
+            waited += wait
 
     async def post_bytes(self, path: str, payload: JsonObject) -> HttpBinaryResponse:
         """POST an exact JSON selection and return authenticated binary content."""
@@ -358,6 +423,35 @@ class HttpJsonClient:
         }
 
 
+def _asks(payload: JsonObject) -> bool:
+    """Read the registration fields only. Ignore questions and user content."""
+
+    def items(value: object) -> list[JsonObject]:
+        if not isinstance(value, (list, tuple)):
+            return []
+        return [cast('JsonObject', v) for v in cast('list[object]', value) if isinstance(v, dict)]
+
+    for tool in items(payload.get('tools')):
+        if tool.get('approval_policy') == 'ask' or any(
+            field.get('approval_choice') is not None
+            for field in items(tool.get('interrupt_dependencies'))
+        ):
+            return True
+    return any(_asks(agent) for agent in items(payload.get('agents')))
+
+
+def _check_protocol(response: httpx.Response) -> None:
+    if not response.is_success or response.headers.get_list(REVIEW_HEADER) != [REVIEW_VERSION]:
+        raise MaivnHTTPError(
+            status_code=HTTPStatus.PRECONDITION_FAILED,
+            reason=(
+                'This server cannot confirm the exact action for approval. '
+                'Update the service before retrying.'
+            ),
+            code='action_review_unavailable',
+        )
+
+
 def _response_object(response: httpx.Response) -> JsonObject:
     _raise_for_status(response)
     if not response.content:
@@ -510,4 +604,5 @@ __all__ = [
     'JsonObject',
     'JsonValue',
     'close_stream_response',
+    'review_outcome',
 ]
