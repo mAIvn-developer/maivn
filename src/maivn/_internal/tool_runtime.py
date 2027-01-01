@@ -42,6 +42,7 @@ from maivn._internal.compat.decorators import (
     InterruptDependency,
     PrivateDataDependency,
     ToolDependency,
+    typed_choice_argument,
 )
 from maivn._internal.compat.interrupts import call_input_handler, typed_interrupt_answer
 from maivn._internal.compat.mcp import MCPToolTarget
@@ -1327,12 +1328,7 @@ class LocalToolRuntime:
         for dependency in _metadata_list(tool.target, INTERRUPT_DEPENDENCIES_ATTR):
             if not isinstance(dependency, InterruptDependency):
                 continue
-            if dependency.arg_name in arguments:
-                continue
-            arguments[dependency.arg_name] = await collect_interrupt_value(
-                dependency,
-                tool_name=tool.name,
-            )
+            arguments[dependency.arg_name] = await _interrupt_argument(tool, dependency, arguments)
         # Agent dependencies are absent here on purpose: the SERVER delegates, runs the
         # sub-agent as a nested session, and binds its result into the call before the
         # tool_call event is published - so the value is already in `supplied`.
@@ -1706,6 +1702,20 @@ def _has_missing_interrupt_argument(
         and dependency.arg_name not in supplied
         for dependency in _metadata_list(tool.target, INTERRUPT_DEPENDENCIES_ATTR)
     )
+
+
+async def _interrupt_argument(
+    tool: ToolMetadata, dependency: InterruptDependency, arguments: Mapping[str, object]
+) -> object:
+    """Use the platform's answer or ask here, then give the tool the type it declares."""
+    if dependency.arg_name in arguments:
+        value = arguments[dependency.arg_name]
+    else:
+        value = await collect_interrupt_value(dependency, tool_name=tool.name)
+    # A reviewed approval compares its exact label, and only that label runs.
+    if not dependency.choices or dependency.approval_choice is not None:
+        return value
+    return typed_choice_argument(tool.target, dependency.arg_name, value)
 
 
 async def collect_interrupt_value(

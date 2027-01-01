@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.7.1] - 2026-12-31
+
+### Fixed
+
+- A selected choice reaches the tool as the type its argument declares: `bool`, `int`, `float` or a `Literal` value. Before, the tool received the label as text. If a label does not fit the declared type, the call fails and the tool does not run. Declare the argument as `str` to receive the label itself.
+
 ## [3.7.0] - 2026-12-30
 
 ### Added

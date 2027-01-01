@@ -6,12 +6,14 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from inspect import signature
+from inspect import get_annotations, signature, unwrap
+from types import SimpleNamespace, UnionType
 from typing import (
     Literal,
     Protocol,
     TypeAlias,
     TypeVar,
+    Union,
     cast,
     get_args,
     get_origin,
@@ -21,7 +23,7 @@ from typing import (
 
 from maivn_contracts.tools import ToolArgumentDependency
 
-from maivn._internal.compat.interrupts import is_agent_generated_prompt
+from maivn._internal.compat.interrupts import is_agent_generated_prompt, typed_interrupt_answer
 
 TOOL_DEPENDENCIES_ATTR = '__maivn_tool_dependencies__'
 ARGUMENT_PRODUCER_REQUIREMENTS_ATTR = '__maivn_argument_producer_requirements__'
@@ -522,11 +524,7 @@ def _detect_input_type_from_annotation(
     InputType,
     tuple[str, ...],
 ]:
-    try:
-        hints = get_type_hints(func)
-    except (NameError, TypeError, AttributeError):
-        return 'text', ()
-    annotation = hints.get(arg_name)
+    annotation = _argument_annotation(func, arg_name)
     if annotation is None:
         return 'text', ()
     origin = get_origin(annotation)
@@ -535,9 +533,51 @@ def _detect_input_type_from_annotation(
         return 'choice', choices
     if annotation is bool:
         return 'boolean', ()
-    if annotation in (int, float):
+    if annotation is int or annotation is float:
         return 'number', ()
     return 'text', ()
+
+
+def _argument_annotation(func: Callable[..., object], arg_name: str) -> object:
+    """Resolve one annotation, even when another one exists only for type checkers."""
+    try:
+        return get_type_hints(func).get(arg_name)
+    except (NameError, TypeError, AttributeError):
+        pass
+    try:
+        probe = SimpleNamespace(__annotations__={arg_name: get_annotations(func)[arg_name]})
+        scope = getattr(unwrap(func), '__globals__', None)
+        return get_type_hints(probe, globalns=scope).get(arg_name)
+    except (KeyError, NameError, TypeError, AttributeError):
+        return None
+
+
+def typed_choice_argument(func: Callable[..., object], arg_name: str, label: object) -> object:
+    """Give the tool a selected label as the type its argument declares.
+
+    Choices travel as labels, and every non-empty label is truthy in Python. A boolean
+    argument must therefore never receive the text "No". A label with no reading as the
+    declared type raises, so the tool does not run on a guess.
+    """
+    if not isinstance(label, str):
+        return label
+    annotation = _argument_annotation(func, arg_name)
+    if get_origin(annotation) in (Union, UnionType):
+        members = [item for item in get_args(annotation) if item is not type(None)]
+        if len(members) != 1:
+            return label
+        annotation = members[0]
+    if get_origin(annotation) is Literal:
+        return next((item for item in get_args(annotation) if str(item) == label), label)
+    if annotation is bool:
+        return typed_interrupt_answer(label, 'boolean')
+    if annotation is int or annotation is float:
+        number = typed_interrupt_answer(label, 'number')
+        if annotation is int and not isinstance(number, int):
+            message = 'The selected choice must be a whole number.'
+            raise ValueError(message)
+        return number
+    return label
 
 
 def _tool_reference(tool_ref: ToolReference) -> tuple[str, str]:
