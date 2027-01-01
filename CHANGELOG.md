@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.7.2] - 2027-01-01
+
+### Fixed
+
+- When a run continues on another server during a platform update, the client sends a finished tool result again until that server takes it, for up to 45 seconds. The tool itself is not run again.
+
 ## [3.7.1] - 2026-12-31
 
 ### Fixed

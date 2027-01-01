@@ -100,6 +100,12 @@ _LATE_TOOL_RESULT_REJECTIONS = frozenset(
         (HTTPStatus.NOT_FOUND, 'unknown_tool_call'),
     }
 )
+# During an update the old server may get a result for a run that the new one continues.
+# It took nothing, so the same result can go out again until it reaches the right server.
+# The limit outlasts the 30 seconds in which both servers get requests.
+_MOVED_RUN = (HTTPStatus.SERVICE_UNAVAILABLE, 'run_on_another_server')
+_MOVED_RUN_DELAY_SECONDS = 0.5
+_MOVED_RUN_LIMIT_SECONDS = 45.0
 # The most results the platform takes in one request.
 _MAX_RESULTS_PER_POST = 256
 _ORCHESTRATOR_ASSISTANT_ID = 'orchestrator_agent'
@@ -440,14 +446,7 @@ class _LocalToolCalls:
     async def _post(self, outcomes: Sequence[ToolOutcomeVariant]) -> None:
         """Send one group. A late one is dropped; any other refusal ends the stream."""
         try:
-            await self._http.post(
-                TOOL_RESULT_BATCH_PATH.format(session_id=self._session_id),
-                {
-                    'outcomes': [
-                        outcome.model_dump(mode='json', exclude_none=True) for outcome in outcomes
-                    ]
-                },
-            )
+            await self._send(outcomes)
         except MaivnHTTPError as exc:
             if (exc.status_code, exc.code) not in _LATE_TOOL_RESULT_REJECTIONS:
                 raise
@@ -459,6 +458,23 @@ class _LocalToolCalls:
                 exc.code,
                 len(outcomes),
             )
+
+    async def _send(self, outcomes: Sequence[ToolOutcomeVariant]) -> None:
+        """Post the results, asking again while another server has the run."""
+        path = TOOL_RESULT_BATCH_PATH.format(session_id=self._session_id)
+        body: JsonObject = {
+            'outcomes': [outcome.model_dump(mode='json', exclude_none=True) for outcome in outcomes]
+        }
+        give_up = time.monotonic() + _MOVED_RUN_LIMIT_SECONDS
+        while True:
+            try:
+                await self._http.post(path, body)
+            except MaivnHTTPError as exc:
+                if (exc.status_code, exc.code) != _MOVED_RUN or time.monotonic() >= give_up:
+                    raise
+                await asyncio.sleep(_MOVED_RUN_DELAY_SECONDS)
+            else:
+                return
 
 
 async def stream_with_local_tools(  # noqa: C901, PLR0913, PLR0915 - coordinated lifecycle pump.
